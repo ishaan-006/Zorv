@@ -92,9 +92,8 @@ Outputs a Markdown summary table to stdout and raw metrics to `benchmarks/result
 ### Frontend (`web/`) — Vercel or Cloudflare Pages
 Both platforms provide free static hosting with automatic HTTPS and global CDN:
 - **Vercel**:
-  - Set **Root Directory** to `web`.
-  - Build Command: `npm run build` | Output Directory: `dist`.
-  - `web/vercel.json` configures SPA fallback rewrites (`/(.*) -> /index.html`), `COOP`/`COEP` headers, and immutable asset caching.
+  - Keep **Root Directory** at the repository root (`.`).
+  - Root `vercel.json` configures `npm ci`, builds `@zorv/core`, `@zorv/codemirror`, and `crdt-studio-web`, serves `web/dist`, and sets SPA fallback rewrites (`/(.*) -> /index.html`), `COOP` headers, and immutable asset caching.
 - **Cloudflare Pages**:
   - Set **Root Directory** to `web`.
   - Build Command: `npm run build` | Build Output Directory: `dist`.
