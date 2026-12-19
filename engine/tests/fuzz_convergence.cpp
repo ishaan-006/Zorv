@@ -464,6 +464,49 @@ void test_zorv_map_and_list(TestRunner& tr) {
     CHECK(tr, col.integrate(crdt::ListOp{crdt::ListOp::Kind::Insert, ItemId{c1, 0}, std::nullopt, std::nullopt, "first"}));
     CHECK(tr, col.integrate(crdt::ListOp{crdt::ListOp::Kind::Insert, ItemId{c2, 1}, std::nullopt, std::nullopt, "second"}));
     CHECK(tr, col.size() == 2);
+
+    crdt::ZorvList prep_src(1);
+    prep_src.insert(0, "A");
+    prep_src.insert(0, "B");
+    auto prep_delta = crdt::codec::encode_list_delta(prep_src);
+    crdt::ZorvList prep_dst(2);
+    CHECK(tr, crdt::codec::apply_list_delta(prep_dst, prep_delta));
+    CHECK(tr, prep_dst.items() == prep_src.items());
+    CHECK(tr, prep_dst.size() == 2);
+
+    crdt::ZorvList base(1);
+    auto x = base.insert(0, "X");
+    auto y = base.insert(1, "Y");
+    crdt::ZorvList lp1(1);
+    crdt::ZorvList lp2(2);
+    crdt::ZorvList lp3(3);
+    lp1.integrate(x);
+    lp1.integrate(y);
+    lp2.integrate(x);
+    lp2.integrate(y);
+    lp3.integrate(x);
+    lp3.integrate(y);
+    auto q = lp1.insert(1, "Q");
+    auto p_op = lp2.insert(1, "P");
+    lp3.integrate(q);
+    auto r = lp3.insert(1, "R");
+    crdt::ZorvList peer_a(10);
+    crdt::ZorvList peer_b(11);
+    peer_a.integrate(r);
+    peer_a.integrate(p_op);
+    peer_a.integrate(q);
+    peer_a.integrate(y);
+    peer_a.integrate(x);
+    peer_b.integrate(x);
+    peer_b.integrate(y);
+    peer_b.integrate(q);
+    peer_b.integrate(r);
+    peer_b.integrate(p_op);
+    CHECK(tr, peer_a.pending_count() == 0);
+    CHECK(tr, peer_b.pending_count() == 0);
+    CHECK(tr, peer_a.items() == peer_b.items());
+    std::vector<std::string> expected_order{"X", "R", "Q", "P", "Y"};
+    CHECK(tr, peer_a.items() == expected_order);
 }
 
 void test_rich_text_marks(TestRunner& tr) {
