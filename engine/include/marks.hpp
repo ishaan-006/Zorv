@@ -80,7 +80,7 @@ public:
         }
         const MarkOp& cur = it->second;
         if (op.timestamp > cur.timestamp ||
-            (op.timestamp == cur.timestamp && op.id.client_id > cur.id.client_id)) {
+            (op.timestamp == cur.timestamp && op.id > cur.id)) {
             it->second = op;
             return true;
         }

@@ -115,7 +115,7 @@ bool read_insert_op(std::span<const uint8_t>& input, crdt::Operation& op) {
     if (!read_u8(input, flags)) {
         return false;
     }
-    if ((flags & 0x01U) != 0) {
+    if ((flags & ~0x06U) != 0) {
         return false;
     }
     op.kind = crdt::Operation::Kind::Insert;

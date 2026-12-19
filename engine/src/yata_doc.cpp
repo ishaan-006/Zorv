@@ -506,6 +506,24 @@ std::vector<Operation> YataDoc::local_delete(size_t index, size_t len, std::stri
 }
 
 void YataDoc::queue_pending(ItemId missing_dep, Operation op) {
+    static constexpr size_t kMaxPendingOps = 200000;
+    auto client_it = pending_by_dep_.find(missing_dep.client_id);
+    if (client_it != pending_by_dep_.end()) {
+        auto clock_it = client_it->second.find(missing_dep.clock);
+        if (clock_it != client_it->second.end()) {
+            for (const auto& existing : clock_it->second) {
+                if (existing.kind == op.kind &&
+                    existing.id == op.id &&
+                    existing.delete_len == op.delete_len &&
+                    existing.text.size() == op.text.size()) {
+                    return;
+                }
+            }
+        }
+    }
+    if (pending_count_ >= kMaxPendingOps) {
+        return;
+    }
     pending_by_dep_[missing_dep.client_id][missing_dep.clock].push_back(std::move(op));
     ++pending_count_;
 }

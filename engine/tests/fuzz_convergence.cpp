@@ -383,6 +383,16 @@ void test_evil_inputs_and_idempotency(TestRunner& tr) {
     CHECK(tr, ovf_doc.get_stats().pending_ops == 0);
     CHECK(tr, !ovf_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 0xFFFFFFF8U}, std::nullopt, std::nullopt, "0123456789", 0}));
     CHECK(tr, ovf_doc.get_text() == "x");
+
+    YataDoc dedup_doc(9);
+    Operation orphan{Operation::Kind::Insert, ItemId{2, 5}, ItemId{2, 4}, std::nullopt, "z", 0};
+    CHECK(tr, !dedup_doc.integrate(orphan));
+    CHECK(tr, !dedup_doc.integrate(orphan));
+    CHECK(tr, !dedup_doc.integrate(orphan));
+    CHECK(tr, dedup_doc.get_stats().pending_ops == 1);
+
+    std::vector<uint8_t> bad_flags{0x80U, 0x01U, 0x00U, 0x01U, 'x'};
+    CHECK(tr, !crdt::codec::decode_operation(bad_flags).has_value());
 }
 
 void test_multi_peer_undo_redo_convergence(TestRunner& tr) {
@@ -542,6 +552,17 @@ void test_rich_text_marks(TestRunner& tr) {
     auto mbytes = crdt::codec::encode_marks_delta(ms1);
     CHECK(tr, crdt::codec::apply_marks_delta(ms2, mbytes));
     CHECK(tr, ms2.resolve(p1) == spans);
+
+    crdt::MarkSet mt1(1);
+    crdt::MarkSet mt2(2);
+    crdt::MarkOp ma{ItemId{5, 0}, ItemId{1, 0}, ItemId{1, 2}, "bold", "A", 10, true};
+    crdt::MarkOp mb{ItemId{5, 1}, ItemId{1, 0}, ItemId{1, 2}, "bold", "B", 10, true};
+    mt1.integrate(ma);
+    mt1.integrate(mb);
+    mt2.integrate(mb);
+    mt2.integrate(ma);
+    CHECK(tr, mt1.all_ops()[0].value == "B");
+    CHECK(tr, mt2.all_ops()[0].value == "B");
 }
 
 void test_compact_snapshot_pruning(TestRunner& tr) {
