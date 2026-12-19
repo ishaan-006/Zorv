@@ -12,22 +12,57 @@ import { WebSocket } from 'ws';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const cliEntry = resolve(__dirname, '../dist/bin.js');
 
-async function encryptPayload(key: webcrypto.CryptoKey, plaintext: Uint8Array): Promise<Uint8Array> {
+async function encryptPayload(
+  key: webcrypto.CryptoKey,
+  plaintext: Uint8Array,
+  tag: number,
+): Promise<Uint8Array> {
   const iv = webcrypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext.slice().buffer));
+  const aad = new Uint8Array([tag]);
+  const ct = new Uint8Array(
+    await webcrypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: aad.buffer },
+      key,
+      plaintext.slice().buffer,
+    ),
+  );
   const out = new Uint8Array(12 + ct.byteLength);
   out.set(iv, 0);
   out.set(ct, 12);
   return out;
 }
 
-async function decryptPayload(key: webcrypto.CryptoKey, enc: Uint8Array): Promise<Uint8Array | null> {
+async function decryptPayload(
+  key: webcrypto.CryptoKey,
+  enc: Uint8Array,
+  tag: number,
+): Promise<Uint8Array | null> {
   try {
-    const plain = await webcrypto.subtle.decrypt({ name: 'AES-GCM', iv: enc.subarray(0, 12) }, key, enc.subarray(12).slice().buffer);
+    const aad = new Uint8Array([tag]);
+    const plain = await webcrypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: enc.subarray(0, 12), additionalData: aad.buffer },
+      key,
+      enc.subarray(12).slice().buffer,
+    );
     return new Uint8Array(plain);
   } catch {
     return null;
   }
+}
+
+function waitFor(cond: () => boolean, label: string, timeoutMs = 5000): Promise<void> {
+  return new Promise<void>((resolveWait, rejectWait) => {
+    const deadline = Date.now() + timeoutMs;
+    const iv = setInterval(() => {
+      if (cond()) {
+        clearInterval(iv);
+        resolveWait();
+      } else if (Date.now() > deadline) {
+        clearInterval(iv);
+        rejectWait(new Error(`Timed out waiting for: ${label}`));
+      }
+    }, 20);
+  });
 }
 
 test('cli loads file, syncs E2EE binary frames, writes back to disk, and watches local edits without echo loop', async () => {
@@ -68,10 +103,10 @@ test('cli loads file, syncs E2EE binary frames, writes back to disk, and watches
     ws.on('message', async (raw) => {
       const frame = new Uint8Array(raw as ArrayBuffer);
       const tag = frame[0];
-      const plain = await decryptPayload(key, frame.subarray(1));
+      const plain = await decryptPayload(key, frame.subarray(1), tag);
       if (!plain) return;
       if (tag === 0x01) {
-        const svEnc = await encryptPayload(key, remoteDoc.getStateVector());
+        const svEnc = await encryptPayload(key, remoteDoc.getStateVector(), 0x01);
         const svFrame = new Uint8Array(1 + svEnc.byteLength);
         svFrame[0] = 0x01;
         svFrame.set(svEnc, 1);
@@ -82,42 +117,20 @@ test('cli loads file, syncs E2EE binary frames, writes back to disk, and watches
       }
     });
 
-    await new Promise<void>((r) => {
-      const iv = setInterval(() => {
-        if (remoteDoc.getText() === 'hello') {
-          clearInterval(iv);
-          r();
-        }
-      }, 20);
-    });
+    await waitFor(() => remoteDoc.getText() === 'hello', 'initial sync');
 
     const delta = remoteDoc.insert(5, ' cli');
-    const encDelta = await encryptPayload(key, delta);
+    const encDelta = await encryptPayload(key, delta, 0x02);
     const deltaFrame = new Uint8Array(1 + encDelta.byteLength);
     deltaFrame[0] = 0x02;
     deltaFrame.set(encDelta, 1);
     ws.send(deltaFrame);
 
-    await new Promise<void>((r) => {
-      const iv = setInterval(() => {
-        if (readFileSync(filePath, 'utf8') === 'hello cli') {
-          clearInterval(iv);
-          r();
-        }
-      }, 20);
-    });
+    await waitFor(() => readFileSync(filePath, 'utf8') === 'hello cli', 'disk write');
 
-    await new Promise((r) => setTimeout(r, 250));
     writeFileSync(filePath, 'hello cli!', 'utf8');
 
-    await new Promise<void>((r) => {
-      const iv = setInterval(() => {
-        if (remoteDoc.getText() === 'hello cli!') {
-          clearInterval(iv);
-          r();
-        }
-      }, 20);
-    });
+    await waitFor(() => remoteDoc.getText() === 'hello cli!', 'local edit sync');
 
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(readFileSync(filePath, 'utf8'), 'hello cli!');
@@ -126,7 +139,9 @@ test('cli loads file, syncs E2EE binary frames, writes back to disk, and watches
     ws.close();
     remoteDoc.destroy();
   } finally {
+    const exited = new Promise<void>((r) => child.once('exit', () => r()));
     child.kill('SIGTERM');
+    await exited;
     rmSync(dir, { recursive: true, force: true });
   }
 });
