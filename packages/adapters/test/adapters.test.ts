@@ -64,7 +64,8 @@ test('RedisPersistenceAdapter roundtrip with in-memory Redis mock', async () => 
   assert.equal(await adapter.loadSnapshot('r1'), null);
 
   const d1 = new Uint8Array([10, 20]);
-  await adapter.appendDelta('r1', d1);
+  const seq1 = await adapter.appendDelta('r1', d1);
+  assert.equal(seq1, 1);
   const deltas = await adapter.getDeltasSince('r1', 0);
   assert.equal(deltas.length, 1);
   assert.deepEqual(deltas[0], d1);
@@ -73,4 +74,13 @@ test('RedisPersistenceAdapter roundtrip with in-memory Redis mock', async () => 
   await adapter.saveSnapshot('r1', snap);
   assert.deepEqual(await adapter.loadSnapshot('r1'), snap);
   assert.equal((await adapter.getDeltasSince('r1', 0)).length, 0);
+
+  const d2 = new Uint8Array([30, 40]);
+  const seq2 = await adapter.appendDelta('r1', d2);
+  assert.equal(seq2, 2);
+  assert.deepEqual(await adapter.getDeltasSince('r1', seq1), [d2]);
+  assert.deepEqual(await adapter.getDeltasSince('r1', seq2), []);
+
+  await adapter.saveSnapshot('r1', new Uint8Array(0));
+  assert.deepEqual(await adapter.loadSnapshot('r1'), new Uint8Array(0));
 });

@@ -44,12 +44,19 @@ export class SqlitePersistenceAdapter implements PersistenceAdapter {
 
   async saveSnapshot(roomId: string, snapshot: Uint8Array): Promise<void> {
     const now = Date.now();
-    this.db
-      .prepare(
-        'INSERT INTO zorv_snapshots (room_id, data, updated_at) VALUES (?, ?, ?) ON CONFLICT(room_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
-      )
-      .run(roomId, Buffer.from(snapshot), now);
-    this.db.prepare('DELETE FROM zorv_deltas WHERE room_id = ?').run(roomId);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          'INSERT INTO zorv_snapshots (room_id, data, updated_at) VALUES (?, ?, ?) ON CONFLICT(room_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
+        )
+        .run(roomId, Buffer.from(snapshot), now);
+      this.db.prepare('DELETE FROM zorv_deltas WHERE room_id = ?').run(roomId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   async appendDelta(roomId: string, delta: Uint8Array): Promise<number> {
