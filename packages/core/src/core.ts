@@ -165,6 +165,33 @@ function randomClientId(): bigint {
   return id === 0n ? 1n : id;
 }
 
+function utf16ToUtf8OffsetInBytes(buf: Uint8Array, utf16Index: number): number {
+  if (utf16Index <= 0) {
+    return 0;
+  }
+  let u16 = 0;
+  let bytePos = 0;
+  while (bytePos < buf.byteLength && u16 < utf16Index) {
+    const b = buf[bytePos];
+    if (b < 0x80) {
+      bytePos += 1;
+      u16 += 1;
+    } else if ((b & 0xe0) === 0xc0) {
+      bytePos += 2;
+      u16 += 1;
+    } else if ((b & 0xf0) === 0xe0) {
+      bytePos += 3;
+      u16 += 1;
+    } else if ((b & 0xf8) === 0xf0) {
+      bytePos += 4;
+      u16 += 2;
+    } else {
+      bytePos += 1;
+    }
+  }
+  return Math.min(bytePos, buf.byteLength);
+}
+
 export class ZorvDoc {
   private readonly mod: CrdtWasmModule;
   private handle: number;
@@ -205,19 +232,33 @@ export class ZorvDoc {
     return this.mod.HEAPU8.slice(ptr, ptr + len);
   }
 
+  private getUtf8BytesView(): Uint8Array {
+    const len = this.mod._doc_get_text(this.handle);
+    if (len === 0) {
+      return new Uint8Array(0);
+    }
+    const ptr = this.mod._doc_get_text_ptr(this.handle);
+    if (ptr === 0) {
+      return new Uint8Array(0);
+    }
+    return this.mod.HEAPU8.subarray(ptr, ptr + len);
+  }
+
   insert(index: number, text: string): Uint8Array {
     const handle = this.ensureHandle();
     const encoded = textEncoder.encode(text);
     if (encoded.byteLength === 0) {
       return new Uint8Array(0);
     }
+    const byteIndex =
+      index <= 0 ? 0 : utf16ToUtf8OffsetInBytes(this.getUtf8BytesView(), index);
     const ptr = this.mod._doc_alloc(encoded.byteLength);
     if (ptr === 0) {
       throw new Error('WASM allocation failed');
     }
     try {
       this.mod.HEAPU8.set(encoded, ptr);
-      const outLen = this.mod._doc_local_insert(handle, index, ptr, encoded.byteLength);
+      const outLen = this.mod._doc_local_insert(handle, byteIndex, ptr, encoded.byteLength);
       return this.readOutBuffer(outLen);
     } finally {
       this.mod._doc_free(ptr);
@@ -229,7 +270,19 @@ export class ZorvDoc {
     if (len <= 0) {
       return new Uint8Array(0);
     }
-    const outLen = this.mod._doc_local_delete(handle, index, len);
+    const startUtf16 = index < 0 ? 0 : index;
+    const endUtf16 = index + len;
+    if (endUtf16 <= startUtf16) {
+      return new Uint8Array(0);
+    }
+    const view = this.getUtf8BytesView();
+    const byteStart = utf16ToUtf8OffsetInBytes(view, startUtf16);
+    const byteEnd = utf16ToUtf8OffsetInBytes(view, endUtf16);
+    const byteLen = byteEnd - byteStart;
+    if (byteLen <= 0) {
+      return new Uint8Array(0);
+    }
+    const outLen = this.mod._doc_local_delete(handle, byteStart, byteLen);
     return this.readOutBuffer(outLen);
   }
 

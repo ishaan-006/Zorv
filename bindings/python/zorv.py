@@ -151,17 +151,33 @@ class ZorvDoc:
             return b""
         return ctypes.string_at(ptr, length)
 
+    def _codepoint_to_utf8_offset(self, index: int) -> int:
+        if index <= 0:
+            return 0
+        return len(self.get_text()[:index].encode("utf-8"))
+
     def insert(self, index: int, text: str) -> bytes:
         raw = text.encode("utf-8")
         if not raw:
             return b""
-        n = self._lib.doc_local_insert(self._handle, index, raw, len(raw))
+        byte_index = self._codepoint_to_utf8_offset(index)
+        n = self._lib.doc_local_insert(self._handle, byte_index, raw, len(raw))
         return self._read_out(n)
 
     def delete(self, index: int, length: int) -> bytes:
         if length <= 0:
             return b""
-        n = self._lib.doc_local_delete(self._handle, index, length)
+        start = max(0, index)
+        end = index + length
+        if end <= start:
+            return b""
+        current = self.get_text()
+        byte_start = len(current[:start].encode("utf-8"))
+        byte_end = len(current[:end].encode("utf-8"))
+        byte_len = byte_end - byte_start
+        if byte_len <= 0:
+            return b""
+        n = self._lib.doc_local_delete(self._handle, byte_start, byte_len)
         return self._read_out(n)
 
     def get_text(self) -> str:
