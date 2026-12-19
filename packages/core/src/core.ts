@@ -102,16 +102,46 @@ export function setDefaultWasmLoader(loader: WasmLoader): void {
 }
 
 export function instantiateWithBytes(bytes: Uint8Array): Promise<CrdtWasmModule> {
-  return createModule({
-    instantiateWasm(
-      imports: WebAssembly.Imports,
-      successCallback: (inst: WebAssembly.Instance, mod: WebAssembly.Module) => void,
-    ) {
-      void WebAssembly.instantiate(bytes.buffer as ArrayBuffer, imports).then(({ instance, module }) => {
-        successCallback(instance, module);
-      });
-      return {};
-    },
+  const exactBuffer: ArrayBuffer =
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+      ? bytes.buffer
+      : bytes.slice().buffer;
+  return new Promise<CrdtWasmModule>((resolve, reject) => {
+    let settled = false;
+    createModule({
+      instantiateWasm(
+        imports: WebAssembly.Imports,
+        successCallback: (inst: WebAssembly.Instance, mod: WebAssembly.Module) => void,
+      ) {
+        WebAssembly.instantiate(exactBuffer, imports).then(
+          ({ instance, module }) => {
+            successCallback(instance, module);
+          },
+          (err: unknown) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          },
+        );
+        return {};
+      },
+    }).then(
+      (mod) => {
+        if (!settled) {
+          settled = true;
+          resolve(mod);
+        }
+      },
+      (err: unknown) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      },
+    );
   });
 }
 
@@ -371,6 +401,10 @@ export class ZorvDoc {
     return this.ensureHandle();
   }
 
+  hasSameModule(mod: CrdtWasmModule): boolean {
+    return this.mod === mod;
+  }
+
   destroy(): void {
     if (this.handle !== 0) {
       this.mod._doc_destroy(this.handle);
@@ -398,7 +432,7 @@ export function createZorvWorkerClient(worker: Worker): ZorvWorkerClient {
   let reqId = 0;
   const pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
 
-  worker.addEventListener('message', (event: MessageEvent<{ id?: number; type: string; error?: string; [k: string]: unknown }>) => {
+  const onMessage = (event: MessageEvent<{ id?: number; type: string; error?: string; [k: string]: unknown }>) => {
     const res = event.data;
     if (typeof res?.id !== 'number') {
       return;
@@ -413,7 +447,23 @@ export function createZorvWorkerClient(worker: Worker): ZorvWorkerClient {
     } else {
       entry.resolve(res);
     }
-  });
+  };
+  const rejectAll = (err: Error) => {
+    for (const entry of pending.values()) {
+      entry.reject(err);
+    }
+    pending.clear();
+  };
+  const onError = (event: ErrorEvent) => {
+    rejectAll(new Error(event.message || 'Worker error'));
+  };
+  const onMessageError = () => {
+    rejectAll(new Error('Worker message deserialization error'));
+  };
+
+  worker.addEventListener('message', onMessage);
+  worker.addEventListener('error', onError);
+  worker.addEventListener('messageerror', onMessageError);
 
   function call<T>(req: Record<string, unknown>, transfer?: Transferable[]): Promise<T> {
     const id = ++reqId;
@@ -467,7 +517,10 @@ export function createZorvWorkerClient(worker: Worker): ZorvWorkerClient {
       await call({ type: 'destroy' });
     },
     terminate() {
-      pending.clear();
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+      worker.removeEventListener('messageerror', onMessageError);
+      rejectAll(new Error('Worker terminated'));
       worker.terminate();
     },
   };
@@ -485,17 +538,26 @@ function allocBytes(mod: CrdtWasmModule, bytes: Uint8Array): number {
 }
 
 function readVarintU64(buf: Uint8Array, state: { pos: number }): number {
-  let result = 0;
-  let shift = 0;
-  while (state.pos < buf.byteLength) {
-    const byte = buf[state.pos++];
-    result += (byte & 0x7f) * 2 ** shift;
-    if ((byte & 0x80) === 0) {
-      return result;
+  let result = 0n;
+  let shift = 0n;
+  for (let i = 0; i < 10; i += 1) {
+    if (state.pos >= buf.byteLength) {
+      throw new Error('Unexpected EOF reading varint');
     }
-    shift += 7;
+    const byte = buf[state.pos++];
+    if (i === 9 && (byte & 0xfe) !== 0) {
+      throw new Error('Invalid varint overflow');
+    }
+    result |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      if (result > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new Error('Varint exceeds safe JS integer range');
+      }
+      return Number(result);
+    }
+    shift += 7n;
   }
-  throw new Error('Unexpected EOF reading varint');
+  throw new Error('Varint exceeds maximum length');
 }
 
 export interface ItemIdLike {
@@ -522,7 +584,11 @@ export class ZorvMap {
   static async create(clientId?: number | bigint | string, options?: ZorvDocOptions): Promise<ZorvMap> {
     const mod = await loadWasmModule(options);
     const id = clientId !== undefined ? BigInt(clientId) : randomClientId();
-    return new ZorvMap(mod, mod._map_create(id));
+    const handle = mod._map_create(id);
+    if (handle === 0) {
+      throw new Error('Failed to create ZorvMap instance');
+    }
+    return new ZorvMap(mod, handle);
   }
 
   private ensureHandle(): number {
@@ -537,12 +603,15 @@ export class ZorvMap {
     const kb = textEncoder.encode(key);
     const vb = textEncoder.encode(value);
     const kp = allocBytes(this.mod, kb);
-    const vp = allocBytes(this.mod, vb);
+    let vp = 0;
     try {
+      vp = allocBytes(this.mod, vb);
       this.mod._map_set(h, kp, kb.byteLength, vp, vb.byteLength);
     } finally {
+      if (vp !== 0) {
+        this.mod._doc_free(vp);
+      }
       this.mod._doc_free(kp);
-      this.mod._doc_free(vp);
     }
   }
 
@@ -570,6 +639,9 @@ export class ZorvMap {
         return '';
       }
       const ptr = this.mod._map_get_out_ptr(h);
+      if (ptr === 0) {
+        return '';
+      }
       return textDecoder.decode(this.mod.HEAPU8.subarray(ptr, ptr + len));
     } finally {
       this.mod._doc_free(kp);
@@ -594,6 +666,9 @@ export class ZorvMap {
       return new Uint8Array(0);
     }
     const ptr = this.mod._map_get_out_ptr(h);
+    if (ptr === 0) {
+      return new Uint8Array(0);
+    }
     return this.mod.HEAPU8.slice(ptr, ptr + len);
   }
 
@@ -630,7 +705,11 @@ export class ZorvList {
   static async create(clientId?: number | bigint | string, options?: ZorvDocOptions): Promise<ZorvList> {
     const mod = await loadWasmModule(options);
     const id = clientId !== undefined ? BigInt(clientId) : randomClientId();
-    return new ZorvList(mod, mod._list_create(id));
+    const handle = mod._list_create(id);
+    if (handle === 0) {
+      throw new Error('Failed to create ZorvList instance');
+    }
+    return new ZorvList(mod, handle);
   }
 
   private ensureHandle(): number {
@@ -669,6 +748,9 @@ export class ZorvList {
       return '';
     }
     const ptr = this.mod._list_get_out_ptr(h);
+    if (ptr === 0) {
+      return '';
+    }
     return textDecoder.decode(this.mod.HEAPU8.subarray(ptr, ptr + len));
   }
 
@@ -679,6 +761,9 @@ export class ZorvList {
       return new Uint8Array(0);
     }
     const ptr = this.mod._list_get_out_ptr(h);
+    if (ptr === 0) {
+      return new Uint8Array(0);
+    }
     return this.mod.HEAPU8.slice(ptr, ptr + len);
   }
 
@@ -715,7 +800,11 @@ export class MarkSet {
   static async create(clientId?: number | bigint | string, options?: ZorvDocOptions): Promise<MarkSet> {
     const mod = await loadWasmModule(options);
     const id = clientId !== undefined ? BigInt(clientId) : randomClientId();
-    return new MarkSet(mod, mod._marks_create(id));
+    const handle = mod._marks_create(id);
+    if (handle === 0) {
+      throw new Error('Failed to create MarkSet instance');
+    }
+    return new MarkSet(mod, handle);
   }
 
   private ensureHandle(): number {
@@ -730,8 +819,9 @@ export class MarkSet {
     const ab = textEncoder.encode(attr);
     const vb = textEncoder.encode(value);
     const ap = allocBytes(this.mod, ab);
-    const vp = allocBytes(this.mod, vb);
+    let vp = 0;
     try {
+      vp = allocBytes(this.mod, vb);
       this.mod._marks_add_mark(
         h,
         BigInt(start.clientId),
@@ -744,8 +834,10 @@ export class MarkSet {
         vb.byteLength,
       );
     } finally {
+      if (vp !== 0) {
+        this.mod._doc_free(vp);
+      }
       this.mod._doc_free(ap);
-      this.mod._doc_free(vp);
     }
   }
 
@@ -770,11 +862,17 @@ export class MarkSet {
 
   getMarksAt(doc: ZorvDoc, index: number): ResolvedMark[] {
     const h = this.ensureHandle();
+    if (!doc.hasSameModule(this.mod)) {
+      throw new Error('MarkSet and ZorvDoc belong to different WASM module instances');
+    }
     const len = this.mod._marks_get_marks_at(h, doc.getRawHandle(), index);
     if (len === 0) {
       return [];
     }
     const ptr = this.mod._marks_get_out_ptr(h);
+    if (ptr === 0) {
+      return [];
+    }
     const buf = this.mod.HEAPU8.subarray(ptr, ptr + len);
     const state = { pos: 0 };
     const count = readVarintU64(buf, state);
@@ -783,9 +881,15 @@ export class MarkSet {
       const startIndex = readVarintU64(buf, state);
       const endIndex = readVarintU64(buf, state);
       const attrLen = readVarintU64(buf, state);
+      if (attrLen > buf.byteLength - state.pos) {
+        throw new Error('Truncated mark attribute');
+      }
       const attr = textDecoder.decode(buf.subarray(state.pos, state.pos + attrLen));
       state.pos += attrLen;
       const valLen = readVarintU64(buf, state);
+      if (valLen > buf.byteLength - state.pos) {
+        throw new Error('Truncated mark value');
+      }
       const value = textDecoder.decode(buf.subarray(state.pos, state.pos + valLen));
       state.pos += valLen;
       out.push({ startIndex, endIndex, attr, value });
@@ -800,6 +904,9 @@ export class MarkSet {
       return new Uint8Array(0);
     }
     const ptr = this.mod._marks_get_out_ptr(h);
+    if (ptr === 0) {
+      return new Uint8Array(0);
+    }
     return this.mod.HEAPU8.slice(ptr, ptr + len);
   }
 
