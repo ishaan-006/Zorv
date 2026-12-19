@@ -369,6 +369,20 @@ void test_evil_inputs_and_idempotency(TestRunner& tr) {
     YataDoc trailing_doc(6);
     CHECK(tr, !crdt::codec::apply_delta(trailing_doc, trailing));
     CHECK(tr, safe_doc.get_text().empty());
+
+    YataDoc overlap_doc(7);
+    CHECK(tr, overlap_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 0}, std::nullopt, std::nullopt, "abc", 0}));
+    CHECK(tr, overlap_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 4}, ItemId{1, 2}, std::nullopt, "efg", 0}));
+    CHECK(tr, !overlap_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 2}, std::nullopt, std::nullopt, "cdef", 0}));
+    CHECK(tr, overlap_doc.get_text() == "abcefg");
+    CHECK(tr, overlap_doc.get_stats().active_chars == 6);
+
+    YataDoc ovf_doc(8);
+    ovf_doc.local_insert(0, "x");
+    CHECK(tr, !ovf_doc.integrate(Operation{Operation::Kind::Delete, ItemId{1, 0xFFFFFFF0U}, std::nullopt, std::nullopt, "", 0x20U}));
+    CHECK(tr, ovf_doc.get_stats().pending_ops == 0);
+    CHECK(tr, !ovf_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 0xFFFFFFF8U}, std::nullopt, std::nullopt, "0123456789", 0}));
+    CHECK(tr, ovf_doc.get_text() == "x");
 }
 
 void test_multi_peer_undo_redo_convergence(TestRunner& tr) {

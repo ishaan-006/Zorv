@@ -3,6 +3,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -45,6 +46,9 @@ public:
         auto it = clocks_.find(client_id);
         if (it == clocks_.end()) {
             return 0;
+        }
+        if (it->second == std::numeric_limits<uint32_t>::max()) {
+            return it->second;
         }
         return it->second + 1;
     }

@@ -423,6 +423,9 @@ Operation YataDoc::local_insert(size_t index, std::string_view text) {
     if (text.empty()) {
         return op;
     }
+    if (text.size() > std::numeric_limits<uint32_t>::max() - next_local_clock_) {
+        return op;
+    }
     if (index > total_active_chars_) {
         index = total_active_chars_;
     }
@@ -538,6 +541,9 @@ bool YataDoc::integrate_insert(
     if (op.text.empty()) {
         return false;
     }
+    if (op.text.size() > std::numeric_limits<uint32_t>::max() - op.id.clock) {
+        return false;
+    }
 
     uint32_t start_clock = op.id.clock;
     uint32_t total_len = static_cast<uint32_t>(op.text.size());
@@ -566,10 +572,13 @@ bool YataDoc::integrate_insert(
         effective.text = op.text.substr(offset);
     }
 
-    if (effective.id.client_id == client_id_) {
-        uint32_t req_next = effective.id.clock + static_cast<uint32_t>(effective.text.size());
-        if (req_next > next_local_clock_) {
-            next_local_clock_ = req_next;
+    {
+        auto client_it = client_blocks_.find(effective.id.client_id);
+        if (client_it != client_blocks_.end()) {
+            auto overlap_it = client_it->second.lower_bound(effective.id.clock);
+            if (overlap_it != client_it->second.end() && overlap_it->first < end_clock) {
+                return false;
+            }
         }
     }
 
@@ -588,6 +597,13 @@ bool YataDoc::integrate_insert(
             effective.id.clock + static_cast<uint32_t>(effective.text.size())
         ); !missing.has_value()) {
         return false;
+    }
+
+    if (effective.id.client_id == client_id_) {
+        uint32_t req_next = effective.id.clock + static_cast<uint32_t>(effective.text.size());
+        if (req_next > next_local_clock_) {
+            next_local_clock_ = req_next;
+        }
     }
 
     Block* left_blk = nullptr;
@@ -695,6 +711,9 @@ bool YataDoc::integrate_insert(
 
 bool YataDoc::integrate_delete(const Operation& op) {
     if (op.delete_len == 0) {
+        return false;
+    }
+    if (op.delete_len > std::numeric_limits<uint32_t>::max() - op.id.clock) {
         return false;
     }
     uint32_t start = op.id.clock;
@@ -885,7 +904,7 @@ std::vector<Operation> YataDoc::delete_by_item_range(
     std::vector<std::pair<ItemId, std::string>>* deleted_segments
 ) {
     std::vector<Operation> out;
-    if (len == 0) {
+    if (len == 0 || len > std::numeric_limits<uint32_t>::max() - start.clock) {
         return out;
     }
     uint32_t cur = start.clock;
