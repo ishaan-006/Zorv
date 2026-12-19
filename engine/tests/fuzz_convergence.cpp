@@ -505,6 +505,29 @@ void test_compact_snapshot_pruning(TestRunner& tr) {
     ms.add_mark(ItemId{1, 6}, ItemId{1, 15}, "strike", "true");
     CHECK(tr, ms.resolve(restored).empty());
     CHECK(tr, ms.prune_missing(restored) == 1);
+
+    YataDoc pre(1);
+    pre.local_insert(0, "world");
+    pre.local_insert(0, "hello ");
+    auto pre_snap = pre.compact_snapshot();
+    YataDoc post(2);
+    CHECK(tr, post.apply_compact_snapshot(pre_snap));
+    CHECK(tr, post.get_text() == "hello world");
+    CHECK(tr, post.index_of_item(ItemId{1, 0}).has_value());
+
+    YataDoc third(3);
+    auto post_delta = crdt::codec::encode_delta(post, StateVector{});
+    CHECK(tr, crdt::codec::apply_delta(third, post_delta));
+    CHECK(tr, third.get_text() == "hello world");
+
+    Operation remote_after = pre.local_insert(11, "!");
+    Operation local_after = post.local_insert(5, ",");
+    CHECK(tr, post.integrate(remote_after));
+    CHECK(tr, pre.integrate(local_after));
+    CHECK(tr, post.get_stats().pending_ops == 0);
+    CHECK(tr, pre.get_stats().pending_ops == 0);
+    CHECK(tr, post.get_text() == "hello, world!");
+    CHECK(tr, pre.get_text() == "hello, world!");
 }
 
 void test_fuzz_undo_and_list_convergence(TestRunner& tr) {
