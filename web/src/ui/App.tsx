@@ -57,13 +57,37 @@ function colorForPeer(peerId: string): string {
 
 function readSignalingUrl(): string {
   const meta = import.meta as unknown as { env?: Record<string, string | undefined> };
-  return meta.env?.VITE_SIGNALING_URL?.trim() || 'ws://localhost:8080';
+  const configured = meta.env?.VITE_SIGNALING_URL?.trim();
+  if (configured) {
+    return configured;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.hostname}:8080`;
+}
+
+function validateWsRelayUrl(raw: string | undefined): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(raw);
+    const isLocalhost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (parsed.protocol === 'wss:') {
+      return parsed.toString();
+    }
+    if (parsed.protocol === 'ws:' && (window.location.protocol !== 'https:' || isLocalhost)) {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 function readInitialTransportConfig(): { mode: TransportMode; wsRelayUrl?: string } {
   const params = new URLSearchParams(window.location.search);
   const modeParam = params.get('mode')?.trim();
-  const wsParam = params.get('ws')?.trim() || undefined;
+  const wsParam = validateWsRelayUrl(params.get('ws')?.trim());
   if (modeParam === 'ws-relay' || modeParam === 'webrtc' || modeParam === 'broadcast') {
     return { mode: modeParam, wsRelayUrl: wsParam };
   }
@@ -350,6 +374,9 @@ export function App() {
       },
       onPeersChange: (peers) => {
         setConnectedPeers(peers);
+        if (peers.length === 1 && peers[0] === 'ws-relay') {
+          return;
+        }
         setRemoteCursorsMap((prev) => {
           const activeSet = new Set(peers);
           const next: Record<string, RemotePeerCursor> = {};
