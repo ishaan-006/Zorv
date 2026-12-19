@@ -1,0 +1,26 @@
+{
+  "name": "@zorv/cli",
+  "version": "0.1.0",
+  "description": "Zero-database local file P2P E2EE sync CLI for Zorv",
+  "type": "module",
+  "bin": {
+    "zorv": "./dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc && chmod +x dist/bin.js",
+    "test": "tsc test/cli.test.ts --outDir .test-dist --module NodeNext --moduleResolution NodeNext --target ES2022 --skipLibCheck && node --test .test-dist/cli.test.js && rm -rf .test-dist",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@zorv/core": "*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.5.14",
+    "typescript": "^5.7.0"
+  }
+}

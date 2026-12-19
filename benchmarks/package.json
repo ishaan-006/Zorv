@@ -1,0 +1,12 @@
+{
+  "name": "crdt-studio-benchmarks",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bench": "node run_bench.mjs"
+  },
+  "dependencies": {
+    "yjs": "^13.6.24"
+  }
+}

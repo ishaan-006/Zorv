@@ -1,0 +1,19 @@
+{
+  "name": "crdt-studio-signaling",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "test": "tsc test/server.test.ts --outDir .test-dist --module NodeNext --moduleResolution NodeNext --target ES2022 --skipLibCheck && node --test .test-dist/server.test.js && rm -rf .test-dist"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.5.14",
+    "typescript": "^5.7.0"
+  }
+}

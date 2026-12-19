@@ -1,0 +1,32 @@
+{
+  "name": "@zorv/mcp",
+  "version": "0.1.0",
+  "description": "Model Context Protocol (MCP) stdio server for concurrent multi-agent CRDT editing via @zorv/core",
+  "type": "module",
+  "bin": {
+    "zorv-mcp": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc && chmod +x dist/index.js",
+    "test": "tsc test/mcp.test.ts --outDir .test-dist --module NodeNext --moduleResolution NodeNext --target ES2022 --skipLibCheck && node --test .test-dist/mcp.test.js && rm -rf .test-dist",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@zorv/core": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

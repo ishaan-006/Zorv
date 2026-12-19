@@ -1,0 +1,7 @@
+trace,engine,ops_per_sec,struct_bytes_per_char,alloc_bytes_per_char,wasm_initial_bytes,wire_bytes,p99_insert_ms,elapsed_ms
+"Trace A: 50k Sequential Inserts","Zorv C++20 WASM",1451836.99,1.0026,27.5251,2097152,50008,0.003196,34.439
+"Trace A: 50k Sequential Inserts","Yjs (JS)",413178.60,1.0004,70.6702,0,50018,0.007534,121.013
+"Trace B: 50k Random Inserts/Deletes","Zorv C++20 WASM",614011.59,226.9031,323.4227,4194304,481462,0.006763,81.432
+"Trace B: 50k Random Inserts/Deletes","Yjs (JS)",162656.92,31.0522,921.4370,0,616635,0.020699,307.395
+"Trace C: 2-Peer Anti-Entropy Merge (10k ops)","Zorv C++20 WASM",746127.56,177.8504,0.0000,25362432,94764,0.004859,13.403
+"Trace C: 2-Peer Anti-Entropy Merge (10k ops)","Yjs (JS)",446694.21,21.0029,1356.5279,0,129063,0.012373,22.387

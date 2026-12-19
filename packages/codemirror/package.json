@@ -1,0 +1,31 @@
+{
+  "name": "@zorv/codemirror",
+  "version": "0.1.0",
+  "description": "Reusable CodeMirror 6 collaborative binding and remote cursor widget for Zorv",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc test/codemirror.test.ts --outDir .test-dist --module NodeNext --moduleResolution NodeNext --target ES2022 --skipLibCheck && node --test .test-dist/codemirror.test.js && rm -rf .test-dist",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@codemirror/state": "^6.0.0",
+    "@codemirror/view": "^6.0.0"
+  },
+  "devDependencies": {
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "typescript": "^5.7.0"
+  }
+}

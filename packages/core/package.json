@@ -1,0 +1,29 @@
+{
+  "name": "@zorv/core",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript ESM wrapper around Zorv's C++20 WebAssembly CRDT engine",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "browser": "./dist/browser.js",
+      "default": "./dist/index.js"
+    },
+    "./wasm": {
+      "import": "./dist/wasm/crdt_engine.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc && node -e \"import('node:fs').then(fs => { fs.mkdirSync('dist/wasm', { recursive: true }); fs.copyFileSync('src/wasm/crdt_engine.js', 'dist/wasm/crdt_engine.js'); fs.copyFileSync('src/wasm/crdt_engine.wasm', 'dist/wasm/crdt_engine.wasm'); fs.copyFileSync('src/wasm/crdt_engine.d.ts', 'dist/wasm/crdt_engine.d.ts'); })\"",
+    "test": "node --test test/core.test.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}
