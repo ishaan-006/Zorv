@@ -26,10 +26,12 @@ export interface RoomPersistedState {
   snapshot: Uint8Array | null;
   undoState: Uint8Array | null;
   deltas: Uint8Array[];
+  opIds: number[];
   decryptFailures: number;
 }
 
 export interface AppendDeltaResult {
+  recordId: number;
   opCount: number;
   shouldCompact: boolean;
 }
@@ -94,22 +96,31 @@ function transactionDone(tx: IDBTransaction): Promise<void> {
   });
 }
 
-function deleteOpsForRoomInTx(opsStore: IDBObjectStore, roomId: string): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
+function collectRoomOpKeysInTx(opsStore: IDBObjectStore, roomId: string): Promise<IDBValidKey[]> {
+  return new Promise<IDBValidKey[]>((resolve, reject) => {
+    const keys: IDBValidKey[] = [];
     const index = opsStore.index(INDEX_BY_ROOM);
     const cursorReq = index.openKeyCursor(IDBKeyRange.only(roomId));
     cursorReq.onsuccess = () => {
       const cursor = cursorReq.result;
       if (!cursor) {
-        resolve();
+        resolve(keys);
         return;
       }
-      opsStore.delete(cursor.primaryKey);
+      keys.push(cursor.primaryKey);
       cursor.continue();
     };
     cursorReq.onerror = () => {
       reject(cursorReq.error ?? new Error('Failed to iterate room ops'));
     };
+  });
+}
+
+function deleteOpsForRoomInTx(opsStore: IDBObjectStore, roomId: string): Promise<void> {
+  return collectRoomOpKeysInTx(opsStore, roomId).then((keys) => {
+    for (const key of keys) {
+      opsStore.delete(key);
+    }
   });
 }
 
@@ -119,7 +130,10 @@ export async function appendDelta(
   cryptoKey?: CryptoKey | null,
 ): Promise<AppendDeltaResult> {
   if (bytes.byteLength === 0) {
-    return { opCount: 0, shouldCompact: false };
+    return { recordId: -1, opCount: 0, shouldCompact: false };
+  }
+  if (cryptoKey === null) {
+    throw new Error('Refusing to persist unencrypted delta without an active room key');
   }
   const storedBytes = cryptoKey ? await encryptFramePayload(cryptoKey, bytes) : bytes.slice();
   const db = await openDatabase();
@@ -131,11 +145,12 @@ export async function appendDelta(
     bytes: storedBytes,
     createdAt: Date.now(),
   };
-  await requestToPromise(opsStore.add(record));
+  const addedKey = await requestToPromise(opsStore.add(record));
   const opCount = await requestToPromise(opsStore.index(INDEX_BY_ROOM).count(IDBKeyRange.only(roomId)));
   await transactionDone(tx);
 
   return {
+    recordId: typeof addedKey === 'number' ? addedKey : -1,
     opCount,
     shouldCompact: opCount >= COMPACTION_INTERVAL_OPS,
   };
@@ -159,6 +174,10 @@ export async function loadRoomState(
   await transactionDone(tx);
 
   let decryptFailures = 0;
+  if (cryptoKey === null) {
+    const failedCount = (snapshotRec ? 1 : 0) + (snapshotRec?.undoBytes ? 1 : 0) + opRecords.length;
+    return { snapshot: null, undoState: null, deltas: [], opIds: [], decryptFailures: failedCount };
+  }
   let snapshot: Uint8Array | null = snapshotRec ? new Uint8Array(snapshotRec.bytes) : null;
   if (snapshot && cryptoKey) {
     const decSnap = await decryptFramePayload(cryptoKey, snapshot);
@@ -178,7 +197,11 @@ export async function loadRoomState(
   }
 
   const deltas: Uint8Array[] = [];
+  const opIds: number[] = [];
   for (const rec of opRecords) {
+    if (typeof rec.id === 'number') {
+      opIds.push(rec.id);
+    }
     const raw = new Uint8Array(rec.bytes);
     if (cryptoKey) {
       const dec = await decryptFramePayload(cryptoKey, raw);
@@ -191,7 +214,7 @@ export async function loadRoomState(
       deltas.push(raw);
     }
   }
-  return { snapshot, undoState, deltas, decryptFailures };
+  return { snapshot, undoState, deltas, opIds, decryptFailures };
 }
 
 export async function saveSnapshot(
@@ -199,7 +222,11 @@ export async function saveSnapshot(
   snapshotBytes: Uint8Array,
   cryptoKey?: CryptoKey | null,
   undoBytes?: Uint8Array,
-): Promise<void> {
+  compactedOpIds?: ReadonlySet<number>,
+): Promise<boolean> {
+  if (cryptoKey === null) {
+    throw new Error('Refusing to persist unencrypted snapshot without an active room key');
+  }
   const storedBytes = cryptoKey ? await encryptFramePayload(cryptoKey, snapshotBytes) : snapshotBytes.slice();
   const storedUndo =
     undoBytes && undoBytes.byteLength > 0
@@ -212,6 +239,16 @@ export async function saveSnapshot(
   const snapshotsStore = tx.objectStore(STORE_SNAPSHOTS);
   const opsStore = tx.objectStore(STORE_OPS);
 
+  const existingKeys = await collectRoomOpKeysInTx(opsStore, roomId);
+  if (compactedOpIds) {
+    for (const key of existingKeys) {
+      if (typeof key !== 'number' || !compactedOpIds.has(key)) {
+        await transactionDone(tx);
+        return false;
+      }
+    }
+  }
+
   const record: SnapshotRecord = {
     roomId,
     bytes: storedBytes,
@@ -219,8 +256,11 @@ export async function saveSnapshot(
     updatedAt: Date.now(),
   };
   snapshotsStore.put(record);
-  await deleteOpsForRoomInTx(opsStore, roomId);
+  for (const key of existingKeys) {
+    opsStore.delete(key);
+  }
   await transactionDone(tx);
+  return true;
 }
 
 export async function clearRoom(roomId: string): Promise<void> {

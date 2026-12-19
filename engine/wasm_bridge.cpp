@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -51,6 +52,11 @@ struct MarksHandle {
     std::vector<uint8_t> out_buf;
 };
 
+std::mutex& handle_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
 template <typename T>
 std::unordered_map<uint32_t, T*>& typed_table() {
     static std::unordered_map<uint32_t, T*> table;
@@ -64,11 +70,14 @@ uint32_t& next_handle_id() {
 
 template <typename T>
 uint32_t register_handle(T* ptr) {
-    uint32_t id = next_handle_id()++;
-    if (id == 0) {
-        id = next_handle_id()++;
+    std::lock_guard<std::mutex> lock(handle_mutex());
+    auto& table = typed_table<T>();
+    uint32_t& next_id = next_handle_id();
+    uint32_t id = next_id++;
+    while (id == 0 || table.find(id) != table.end()) {
+        id = next_id++;
     }
-    typed_table<T>().emplace(id, ptr);
+    table.emplace(id, ptr);
     return id;
 }
 
@@ -77,6 +86,7 @@ T* lookup_handle(uint32_t handle) {
     if (handle == 0) {
         return nullptr;
     }
+    std::lock_guard<std::mutex> lock(handle_mutex());
     auto& table = typed_table<T>();
     auto it = table.find(handle);
     return it == table.end() ? nullptr : it->second;
@@ -84,12 +94,17 @@ T* lookup_handle(uint32_t handle) {
 
 template <typename T>
 void release_handle(uint32_t handle) {
-    auto& table = typed_table<T>();
-    auto it = table.find(handle);
-    if (it != table.end()) {
-        delete it->second;
-        table.erase(it);
+    T* ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(handle_mutex());
+        auto& table = typed_table<T>();
+        auto it = table.find(handle);
+        if (it != table.end()) {
+            ptr = it->second;
+            table.erase(it);
+        }
     }
+    delete ptr;
 }
 
 DocHandle* from_handle(uint32_t handle) {
@@ -115,7 +130,7 @@ bool read_insert_op(std::span<const uint8_t>& input, crdt::Operation& op) {
     if (!read_u8(input, flags)) {
         return false;
     }
-    if ((flags & 0x01U) != 0) {
+    if ((flags & ~0x06U) != 0) {
         return false;
     }
     op.kind = crdt::Operation::Kind::Insert;

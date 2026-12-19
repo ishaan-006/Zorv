@@ -2,9 +2,11 @@
 
 #include "types.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -83,89 +85,33 @@ public:
     }
 
     bool integrate(const ListOp& op) {
-        if (op.kind == ListOp::Kind::Delete) {
-            auto it = by_id_.find(id_key(op.id));
-            if (it == by_id_.end() || it->second->deleted) {
-                return false;
+        std::deque<ListOp> worklist;
+        worklist.push_back(op);
+        bool root_integrated = false;
+        bool first = true;
+
+        while (!worklist.empty()) {
+            ListOp cur = std::move(worklist.front());
+            worklist.pop_front();
+            std::optional<ItemId> added;
+            bool ok = integrate_single(cur, added);
+            if (first) {
+                root_integrated = ok;
+                first = false;
             }
-            mark_deleted(it->second);
-            return true;
-        }
-
-        if (by_id_.find(id_key(op.id)) != by_id_.end()) {
-            return false;
-        }
-        if (op.left_origin.has_value() && by_id_.find(id_key(*op.left_origin)) == by_id_.end()) {
-            return false;
-        }
-        if (op.right_origin.has_value() && by_id_.find(id_key(*op.right_origin)) == by_id_.end()) {
-            return false;
-        }
-
-        if (op.id.client_id == client_id_ && op.id.clock >= next_clock_) {
-            next_clock_ = op.id.clock + 1;
-        }
-
-        size_t left_idx = 0;
-        if (op.left_origin.has_value()) {
-            left_idx = order_index_of(by_id_.at(id_key(*op.left_origin))) + 1;
-        }
-        size_t right_idx = total_nodes_;
-        if (op.right_origin.has_value()) {
-            right_idx = order_index_of(by_id_.at(id_key(*op.right_origin)));
-        }
-
-        size_t insert_pos = left_idx;
-        if (left_idx < right_idx) {
-            auto [leaf, leaf_pos] = leaf_at_order_index(left_idx);
-            size_t i = left_idx;
-            while (leaf != nullptr && i < right_idx) {
-                for (size_t k = leaf_pos; k < leaf->nodes.size() && i < right_idx; ++k, ++i) {
-                    const Node* o = leaf->nodes[k];
-                    size_t o_left = o->left_origin.has_value()
-                        ? order_index_of(by_id_.at(id_key(*o->left_origin))) + 1
-                        : 0;
-                    size_t o_right = o->right_origin.has_value()
-                        ? order_index_of(by_id_.at(id_key(*o->right_origin)))
-                        : total_nodes_;
-
-                    if (o_left < left_idx) {
-                        i = right_idx;
-                        break;
-                    }
-                    if (o_left > left_idx) {
-                        insert_pos = i + 1;
-                        continue;
-                    }
-                    if (o->id.client_id < op.id.client_id) {
-                        insert_pos = i + 1;
-                        continue;
-                    }
-                    if (o->id.client_id > op.id.client_id) {
-                        i = right_idx;
-                        break;
-                    }
-                    if (o_right == right_idx && o->id.clock < op.id.clock) {
-                        insert_pos = i + 1;
-                        continue;
-                    }
-                    i = right_idx;
-                    break;
-                }
-                leaf = leaf->next;
-                leaf_pos = 0;
+            if (added.has_value()) {
+                drain_pending(*added, worklist);
             }
         }
-
-        pool_.push_back(Node{op.id, op.left_origin, op.right_origin, op.value, false, nullptr, 0});
-        Node* node_ptr = &pool_.back();
-        by_id_.emplace(id_key(op.id), node_ptr);
-        insert_at_order_index(insert_pos, node_ptr);
-        return true;
+        return root_integrated;
     }
 
     size_t size() const {
         return total_active_;
+    }
+
+    size_t pending_count() const {
+        return pending_count_;
     }
 
     std::optional<std::string> get(size_t index) const {
@@ -194,33 +140,71 @@ public:
     std::vector<ListOp> all_ops() const {
         std::vector<ListOp> out;
         out.reserve(total_nodes_ * 2);
+
+        std::vector<const Node*> all_nodes;
+        all_nodes.reserve(total_nodes_);
         const LeafNode* leaf = head_leaf_;
         while (leaf != nullptr) {
             for (const Node* n : leaf->nodes) {
-                out.push_back(ListOp{
-                    ListOp::Kind::Insert,
-                    n->id,
-                    n->left_origin,
-                    n->right_origin,
-                    n->value,
-                });
+                all_nodes.push_back(n);
             }
             leaf = leaf->next;
         }
-        leaf = head_leaf_;
-        while (leaf != nullptr) {
-            for (const Node* n : leaf->nodes) {
-                if (n->deleted) {
+
+        std::unordered_map<ItemId, bool, ItemIdHash> emitted;
+        emitted.reserve(all_nodes.size());
+        std::vector<const Node*> stack;
+        stack.reserve(all_nodes.size());
+        for (const Node* start : all_nodes) {
+            if (emitted[start->id]) {
+                continue;
+            }
+            stack.push_back(start);
+            while (!stack.empty()) {
+                const Node* n = stack.back();
+                if (emitted[n->id]) {
+                    stack.pop_back();
+                    continue;
+                }
+                bool pushed_dep = false;
+                if (n->left_origin.has_value() && !emitted[*n->left_origin]) {
+                    auto it = by_id_.find(*n->left_origin);
+                    if (it != by_id_.end()) {
+                        stack.push_back(it->second);
+                        pushed_dep = true;
+                    }
+                }
+                if (n->right_origin.has_value() && !emitted[*n->right_origin]) {
+                    auto it = by_id_.find(*n->right_origin);
+                    if (it != by_id_.end()) {
+                        stack.push_back(it->second);
+                        pushed_dep = true;
+                    }
+                }
+                if (!pushed_dep) {
+                    stack.pop_back();
+                    emitted[n->id] = true;
                     out.push_back(ListOp{
-                        ListOp::Kind::Delete,
+                        ListOp::Kind::Insert,
                         n->id,
-                        std::nullopt,
-                        std::nullopt,
-                        std::string{},
+                        n->left_origin,
+                        n->right_origin,
+                        n->value,
                     });
                 }
             }
-            leaf = leaf->next;
+        }
+
+        for (const Node* n : all_nodes) {
+            if (n->deleted) {
+                out.push_back(ListOp{
+                    ListOp::Kind::Delete,
+                    n->id,
+                    std::nullopt,
+                    std::nullopt,
+                    std::string{},
+                });
+            }
         }
         return out;
     }
@@ -237,6 +221,10 @@ private:
         bool deleted = false;
         LeafNode* leaf = nullptr;
         size_t leaf_idx = 0;
+        Node* parent_node = nullptr;
+        bool side_left = false;
+        std::vector<Node*> left_children;
+        std::vector<Node*> right_children;
     };
 
     struct TreeNode {
@@ -266,6 +254,14 @@ private:
         }
     };
 
+    struct ItemIdHash {
+        size_t operator()(const ItemId& id) const noexcept {
+            uint64_t h1 = id.client_id * 11400714819323198485ULL;
+            uint64_t h2 = static_cast<uint64_t>(id.clock) * 14029467366897019727ULL;
+            return static_cast<size_t>(h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)));
+        }
+    };
+
     static constexpr size_t kMaxLeaf = 64;
     static constexpr size_t kMaxChildren = 64;
 
@@ -275,12 +271,175 @@ private:
     std::vector<std::unique_ptr<TreeNode>> tree_pool_;
     TreeNode* root_ = nullptr;
     LeafNode* head_leaf_ = nullptr;
+    std::vector<Node*> root_children_;
     size_t total_nodes_ = 0;
     size_t total_active_ = 0;
-    std::unordered_map<uint64_t, Node*> by_id_;
+    std::unordered_map<ItemId, Node*, ItemIdHash> by_id_;
+    std::unordered_map<ItemId, std::vector<ListOp>, ItemIdHash> pending_by_dep_;
+    size_t pending_count_ = 0;
 
-    static uint64_t id_key(ItemId id) {
-        return (id.client_id * 11400714819323198485ULL) ^ static_cast<uint64_t>(id.clock);
+    void queue_pending(ItemId dep, ListOp op) {
+        auto& vec = pending_by_dep_[dep];
+        for (const auto& existing : vec) {
+            if (existing.kind == op.kind && existing.id == op.id) {
+                return;
+            }
+        }
+        vec.push_back(std::move(op));
+        ++pending_count_;
+    }
+
+    void drain_pending(ItemId dep, std::deque<ListOp>& worklist) {
+        auto it = pending_by_dep_.find(dep);
+        if (it == pending_by_dep_.end()) {
+            return;
+        }
+        for (auto& op : it->second) {
+            worklist.push_back(std::move(op));
+            --pending_count_;
+        }
+        pending_by_dep_.erase(it);
+    }
+
+    bool integrate_single(const ListOp& op, std::optional<ItemId>& added) {
+        if (op.kind == ListOp::Kind::Delete) {
+            auto it = by_id_.find(op.id);
+            if (it == by_id_.end()) {
+                queue_pending(op.id, op);
+                return false;
+            }
+            if (it->second->deleted) {
+                return false;
+            }
+            mark_deleted(it->second);
+            return true;
+        }
+
+        if (by_id_.find(op.id) != by_id_.end()) {
+            return false;
+        }
+        if (op.left_origin.has_value() && by_id_.find(*op.left_origin) == by_id_.end()) {
+            queue_pending(*op.left_origin, op);
+            return false;
+        }
+        if (op.right_origin.has_value() && by_id_.find(*op.right_origin) == by_id_.end()) {
+            queue_pending(*op.right_origin, op);
+            return false;
+        }
+
+        if (op.id.client_id == client_id_ && op.id.clock >= next_clock_) {
+            next_clock_ = op.id.clock < std::numeric_limits<uint32_t>::max()
+                ? op.id.clock + 1
+                : op.id.clock;
+        }
+
+        Node* left_node = op.left_origin.has_value() ? by_id_.at(*op.left_origin) : nullptr;
+        Node* right_node = op.right_origin.has_value() ? by_id_.at(*op.right_origin) : nullptr;
+
+        Node* parent_node = nullptr;
+        bool side_left = false;
+        if (left_node == nullptr && right_node == nullptr) {
+            parent_node = nullptr;
+            side_left = false;
+        } else if (left_node != nullptr && right_node == nullptr) {
+            parent_node = left_node;
+            side_left = false;
+        } else if (left_node == nullptr && right_node != nullptr) {
+            parent_node = right_node;
+            side_left = true;
+        } else if (is_descendant(right_node, left_node)) {
+            parent_node = right_node;
+            side_left = true;
+        } else {
+            parent_node = left_node;
+            side_left = false;
+        }
+
+        std::vector<Node*>& siblings = parent_node == nullptr
+            ? root_children_
+            : (side_left ? parent_node->left_children : parent_node->right_children);
+
+        auto pos_it = std::lower_bound(
+            siblings.begin(),
+            siblings.end(),
+            op.id,
+            [](const Node* a, const ItemId& id) { return a->id < id; }
+        );
+
+        Node* dest_after = nullptr;
+        if (pos_it != siblings.begin()) {
+            Node* prev_sib = *std::prev(pos_it);
+            dest_after = rightmost_descendant(prev_sib);
+        } else if (parent_node == nullptr) {
+            dest_after = nullptr;
+        } else if (side_left) {
+            Node* anchor = siblings.empty() ? parent_node : leftmost_descendant(siblings.front());
+            dest_after = prev_node(anchor);
+        } else {
+            dest_after = parent_node;
+        }
+
+        pool_.push_back(Node{
+            op.id,
+            op.left_origin,
+            op.right_origin,
+            op.value,
+            false,
+            nullptr,
+            0,
+            parent_node,
+            side_left,
+            {},
+            {},
+        });
+        Node* node_ptr = &pool_.back();
+        siblings.insert(pos_it, node_ptr);
+        by_id_.emplace(op.id, node_ptr);
+        insert_node_after(dest_after, node_ptr);
+        added = op.id;
+        return true;
+    }
+
+    static Node* leftmost_descendant(Node* n) {
+        while (!n->left_children.empty()) {
+            n = n->left_children.front();
+        }
+        return n;
+    }
+
+    static Node* rightmost_descendant(Node* n) {
+        while (!n->right_children.empty()) {
+            n = n->right_children.back();
+        }
+        return n;
+    }
+
+    static bool is_descendant(const Node* candidate, const Node* ancestor) {
+        const Node* cur = candidate;
+        while (cur != nullptr) {
+            if (cur == ancestor) {
+                return true;
+            }
+            cur = cur->parent_node;
+        }
+        return false;
+    }
+
+    Node* prev_node(const Node* n) const {
+        if (n == nullptr) {
+            return nullptr;
+        }
+        if (n->leaf_idx > 0) {
+            return n->leaf->nodes[n->leaf_idx - 1];
+        }
+        LeafNode* pl = n->leaf->prev;
+        while (pl != nullptr) {
+            if (!pl->nodes.empty()) {
+                return pl->nodes.back();
+            }
+            pl = pl->prev;
+        }
+        return nullptr;
     }
 
     LeafNode* allocate_leaf() {
@@ -323,45 +482,6 @@ private:
             }
         }
         return nullptr;
-    }
-
-    std::pair<LeafNode*, size_t> leaf_at_order_index(size_t order_idx) const {
-        if (order_idx >= total_nodes_) {
-            LeafNode* tail = head_leaf_;
-            while (tail != nullptr && tail->next != nullptr) {
-                tail = tail->next;
-            }
-            return {tail, tail ? tail->nodes.size() : 0};
-        }
-        const TreeNode* cur = root_;
-        size_t rem = order_idx;
-        while (!cur->is_leaf) {
-            const auto* internal = static_cast<const InternalNode*>(cur);
-            for (size_t i = 0; i < internal->children.size(); ++i) {
-                if (rem < internal->total_counts[i]) {
-                    cur = internal->children[i];
-                    break;
-                }
-                rem -= internal->total_counts[i];
-            }
-        }
-        return {const_cast<LeafNode*>(static_cast<const LeafNode*>(cur)), rem};
-    }
-
-    size_t order_index_of(const Node* n) const {
-        size_t idx = n->leaf_idx;
-        const TreeNode* cur = n->leaf;
-        while (cur->parent != nullptr) {
-            const InternalNode* p = cur->parent;
-            for (size_t i = 0; i < p->children.size(); ++i) {
-                if (p->children[i] == cur) {
-                    break;
-                }
-                idx += p->total_counts[i];
-            }
-            cur = p;
-        }
-        return idx;
     }
 
     void add_deltas(TreeNode* child, int64_t total_delta, int64_t active_delta) {
@@ -449,8 +569,9 @@ private:
         }
     }
 
-    void insert_at_order_index(size_t order_idx, Node* new_node) {
-        auto [leaf, pos] = leaf_at_order_index(order_idx);
+    void insert_node_after(Node* prev, Node* new_node) {
+        LeafNode* leaf = prev == nullptr ? head_leaf_ : prev->leaf;
+        size_t pos = prev == nullptr ? 0 : prev->leaf_idx + 1;
         leaf->nodes.insert(leaf->nodes.begin() + static_cast<std::ptrdiff_t>(pos), new_node);
         new_node->leaf = leaf;
         for (size_t i = pos; i < leaf->nodes.size(); ++i) {

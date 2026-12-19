@@ -90,6 +90,12 @@ bool read_operation_from(std::span<const uint8_t>& input, Operation& op) {
         return false;
     }
     uint8_t kind_raw = flags & 0x01U;
+    if (kind_raw == 0 && (flags & ~0x06U) != 0) {
+        return false;
+    }
+    if (kind_raw != 0 && flags != 0x01U) {
+        return false;
+    }
     op.kind = kind_raw == 0 ? Operation::Kind::Insert : Operation::Kind::Delete;
     if (!read_item_id(input, op.id)) {
         return false;
@@ -392,8 +398,15 @@ bool apply_list_delta(ZorvList& list, std::span<const uint8_t> data) {
         if (!read_u8(data, flags)) {
             return false;
         }
+        uint8_t kind_raw = flags & 0x01U;
+        if (kind_raw == 0 && (flags & ~0x06U) != 0) {
+            return false;
+        }
+        if (kind_raw != 0 && flags != 0x01U) {
+            return false;
+        }
         ListOp op;
-        op.kind = (flags & 0x01U) == 0 ? ListOp::Kind::Insert : ListOp::Kind::Delete;
+        op.kind = kind_raw == 0 ? ListOp::Kind::Insert : ListOp::Kind::Delete;
         if (!read_item_id(data, op.id)) {
             return false;
         }

@@ -369,6 +369,30 @@ void test_evil_inputs_and_idempotency(TestRunner& tr) {
     YataDoc trailing_doc(6);
     CHECK(tr, !crdt::codec::apply_delta(trailing_doc, trailing));
     CHECK(tr, safe_doc.get_text().empty());
+
+    YataDoc overlap_doc(7);
+    CHECK(tr, overlap_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 0}, std::nullopt, std::nullopt, "abc", 0}));
+    CHECK(tr, overlap_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 4}, ItemId{1, 2}, std::nullopt, "efg", 0}));
+    CHECK(tr, !overlap_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 2}, std::nullopt, std::nullopt, "cdef", 0}));
+    CHECK(tr, overlap_doc.get_text() == "abcefg");
+    CHECK(tr, overlap_doc.get_stats().active_chars == 6);
+
+    YataDoc ovf_doc(8);
+    ovf_doc.local_insert(0, "x");
+    CHECK(tr, !ovf_doc.integrate(Operation{Operation::Kind::Delete, ItemId{1, 0xFFFFFFF0U}, std::nullopt, std::nullopt, "", 0x20U}));
+    CHECK(tr, ovf_doc.get_stats().pending_ops == 0);
+    CHECK(tr, !ovf_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 0xFFFFFFF8U}, std::nullopt, std::nullopt, "0123456789", 0}));
+    CHECK(tr, ovf_doc.get_text() == "x");
+
+    YataDoc dedup_doc(9);
+    Operation orphan{Operation::Kind::Insert, ItemId{2, 5}, ItemId{2, 4}, std::nullopt, "z", 0};
+    CHECK(tr, !dedup_doc.integrate(orphan));
+    CHECK(tr, !dedup_doc.integrate(orphan));
+    CHECK(tr, !dedup_doc.integrate(orphan));
+    CHECK(tr, dedup_doc.get_stats().pending_ops == 1);
+
+    std::vector<uint8_t> bad_flags{0x80U, 0x01U, 0x00U, 0x01U, 'x'};
+    CHECK(tr, !crdt::codec::decode_operation(bad_flags).has_value());
 }
 
 void test_multi_peer_undo_redo_convergence(TestRunner& tr) {
@@ -452,6 +476,61 @@ void test_zorv_map_and_list(TestRunner& tr) {
     CHECK(tr, crdt::codec::apply_list_delta(l2, ld1_b));
     CHECK(tr, l1.items() == l2.items());
     CHECK(tr, l1.size() == 4);
+
+    crdt::ZorvList col(1);
+    uint64_t c1 = 1ULL;
+    uint64_t mult = 11400714819323198485ULL;
+    uint64_t inv = mult;
+    for (int i = 0; i < 6; ++i) {
+        inv *= 2ULL - mult * inv;
+    }
+    uint64_t c2 = ((c1 * mult) ^ 1ULL) * inv;
+    CHECK(tr, col.integrate(crdt::ListOp{crdt::ListOp::Kind::Insert, ItemId{c1, 0}, std::nullopt, std::nullopt, "first"}));
+    CHECK(tr, col.integrate(crdt::ListOp{crdt::ListOp::Kind::Insert, ItemId{c2, 1}, std::nullopt, std::nullopt, "second"}));
+    CHECK(tr, col.size() == 2);
+
+    crdt::ZorvList prep_src(1);
+    prep_src.insert(0, "A");
+    prep_src.insert(0, "B");
+    auto prep_delta = crdt::codec::encode_list_delta(prep_src);
+    crdt::ZorvList prep_dst(2);
+    CHECK(tr, crdt::codec::apply_list_delta(prep_dst, prep_delta));
+    CHECK(tr, prep_dst.items() == prep_src.items());
+    CHECK(tr, prep_dst.size() == 2);
+
+    crdt::ZorvList base(1);
+    auto x = base.insert(0, "X");
+    auto y = base.insert(1, "Y");
+    crdt::ZorvList lp1(1);
+    crdt::ZorvList lp2(2);
+    crdt::ZorvList lp3(3);
+    lp1.integrate(x);
+    lp1.integrate(y);
+    lp2.integrate(x);
+    lp2.integrate(y);
+    lp3.integrate(x);
+    lp3.integrate(y);
+    auto q = lp1.insert(1, "Q");
+    auto p_op = lp2.insert(1, "P");
+    lp3.integrate(q);
+    auto r = lp3.insert(1, "R");
+    crdt::ZorvList peer_a(10);
+    crdt::ZorvList peer_b(11);
+    peer_a.integrate(r);
+    peer_a.integrate(p_op);
+    peer_a.integrate(q);
+    peer_a.integrate(y);
+    peer_a.integrate(x);
+    peer_b.integrate(x);
+    peer_b.integrate(y);
+    peer_b.integrate(q);
+    peer_b.integrate(r);
+    peer_b.integrate(p_op);
+    CHECK(tr, peer_a.pending_count() == 0);
+    CHECK(tr, peer_b.pending_count() == 0);
+    CHECK(tr, peer_a.items() == peer_b.items());
+    std::vector<std::string> expected_order{"X", "R", "Q", "P", "Y"};
+    CHECK(tr, peer_a.items() == expected_order);
 }
 
 void test_rich_text_marks(TestRunner& tr) {
@@ -473,6 +552,17 @@ void test_rich_text_marks(TestRunner& tr) {
     auto mbytes = crdt::codec::encode_marks_delta(ms1);
     CHECK(tr, crdt::codec::apply_marks_delta(ms2, mbytes));
     CHECK(tr, ms2.resolve(p1) == spans);
+
+    crdt::MarkSet mt1(1);
+    crdt::MarkSet mt2(2);
+    crdt::MarkOp ma{ItemId{5, 0}, ItemId{1, 0}, ItemId{1, 2}, "bold", "A", 10, true};
+    crdt::MarkOp mb{ItemId{5, 1}, ItemId{1, 0}, ItemId{1, 2}, "bold", "B", 10, true};
+    mt1.integrate(ma);
+    mt1.integrate(mb);
+    mt2.integrate(mb);
+    mt2.integrate(ma);
+    CHECK(tr, mt1.all_ops()[0].value == "B");
+    CHECK(tr, mt2.all_ops()[0].value == "B");
 }
 
 void test_compact_snapshot_pruning(TestRunner& tr) {
@@ -505,6 +595,29 @@ void test_compact_snapshot_pruning(TestRunner& tr) {
     ms.add_mark(ItemId{1, 6}, ItemId{1, 15}, "strike", "true");
     CHECK(tr, ms.resolve(restored).empty());
     CHECK(tr, ms.prune_missing(restored) == 1);
+
+    YataDoc pre(1);
+    pre.local_insert(0, "world");
+    pre.local_insert(0, "hello ");
+    auto pre_snap = pre.compact_snapshot();
+    YataDoc post(2);
+    CHECK(tr, post.apply_compact_snapshot(pre_snap));
+    CHECK(tr, post.get_text() == "hello world");
+    CHECK(tr, post.index_of_item(ItemId{1, 0}).has_value());
+
+    YataDoc third(3);
+    auto post_delta = crdt::codec::encode_delta(post, StateVector{});
+    CHECK(tr, crdt::codec::apply_delta(third, post_delta));
+    CHECK(tr, third.get_text() == "hello world");
+
+    Operation remote_after = pre.local_insert(11, "!");
+    Operation local_after = post.local_insert(5, ",");
+    CHECK(tr, post.integrate(remote_after));
+    CHECK(tr, pre.integrate(local_after));
+    CHECK(tr, post.get_stats().pending_ops == 0);
+    CHECK(tr, pre.get_stats().pending_ops == 0);
+    CHECK(tr, post.get_text() == "hello, world!");
+    CHECK(tr, pre.get_text() == "hello, world!");
 }
 
 void test_fuzz_undo_and_list_convergence(TestRunner& tr) {

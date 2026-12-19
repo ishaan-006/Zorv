@@ -2,6 +2,7 @@
 #include "binary_codec.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace crdt {
@@ -422,6 +423,9 @@ Operation YataDoc::local_insert(size_t index, std::string_view text) {
     if (text.empty()) {
         return op;
     }
+    if (text.size() > std::numeric_limits<uint32_t>::max() - next_local_clock_) {
+        return op;
+    }
     if (index > total_active_chars_) {
         index = total_active_chars_;
     }
@@ -502,6 +506,24 @@ std::vector<Operation> YataDoc::local_delete(size_t index, size_t len, std::stri
 }
 
 void YataDoc::queue_pending(ItemId missing_dep, Operation op) {
+    static constexpr size_t kMaxPendingOps = 200000;
+    auto client_it = pending_by_dep_.find(missing_dep.client_id);
+    if (client_it != pending_by_dep_.end()) {
+        auto clock_it = client_it->second.find(missing_dep.clock);
+        if (clock_it != client_it->second.end()) {
+            for (const auto& existing : clock_it->second) {
+                if (existing.kind == op.kind &&
+                    existing.id == op.id &&
+                    existing.delete_len == op.delete_len &&
+                    existing.text.size() == op.text.size()) {
+                    return;
+                }
+            }
+        }
+    }
+    if (pending_count_ >= kMaxPendingOps) {
+        return;
+    }
     pending_by_dep_[missing_dep.client_id][missing_dep.clock].push_back(std::move(op));
     ++pending_count_;
 }
@@ -537,6 +559,9 @@ bool YataDoc::integrate_insert(
     if (op.text.empty()) {
         return false;
     }
+    if (op.text.size() > std::numeric_limits<uint32_t>::max() - op.id.clock) {
+        return false;
+    }
 
     uint32_t start_clock = op.id.clock;
     uint32_t total_len = static_cast<uint32_t>(op.text.size());
@@ -565,10 +590,13 @@ bool YataDoc::integrate_insert(
         effective.text = op.text.substr(offset);
     }
 
-    if (effective.id.client_id == client_id_) {
-        uint32_t req_next = effective.id.clock + static_cast<uint32_t>(effective.text.size());
-        if (req_next > next_local_clock_) {
-            next_local_clock_ = req_next;
+    {
+        auto client_it = client_blocks_.find(effective.id.client_id);
+        if (client_it != client_blocks_.end()) {
+            auto overlap_it = client_it->second.lower_bound(effective.id.clock);
+            if (overlap_it != client_it->second.end() && overlap_it->first < end_clock) {
+                return false;
+            }
         }
     }
 
@@ -587,6 +615,13 @@ bool YataDoc::integrate_insert(
             effective.id.clock + static_cast<uint32_t>(effective.text.size())
         ); !missing.has_value()) {
         return false;
+    }
+
+    if (effective.id.client_id == client_id_) {
+        uint32_t req_next = effective.id.clock + static_cast<uint32_t>(effective.text.size());
+        if (req_next > next_local_clock_) {
+            next_local_clock_ = req_next;
+        }
     }
 
     Block* left_blk = nullptr;
@@ -694,6 +729,9 @@ bool YataDoc::integrate_insert(
 
 bool YataDoc::integrate_delete(const Operation& op) {
     if (op.delete_len == 0) {
+        return false;
+    }
+    if (op.delete_len > std::numeric_limits<uint32_t>::max() - op.id.clock) {
         return false;
     }
     uint32_t start = op.id.clock;
@@ -884,7 +922,7 @@ std::vector<Operation> YataDoc::delete_by_item_range(
     std::vector<std::pair<ItemId, std::string>>* deleted_segments
 ) {
     std::vector<Operation> out;
-    if (len == 0) {
+    if (len == 0 || len > std::numeric_limits<uint32_t>::max() - start.clock) {
         return out;
     }
     uint32_t cur = start.clock;
@@ -1031,7 +1069,10 @@ bool YataDoc::apply_compact_snapshot(std::span<const uint8_t> data) {
             op.right_origin = right;
         }
         uint64_t text_len = 0;
-        if (!crdt::codec::read_varint_u64(data, text_len) || text_len > data.size()) {
+        if (!crdt::codec::read_varint_u64(data, text_len) || text_len == 0 || text_len > data.size()) {
+            return false;
+        }
+        if (text_len > std::numeric_limits<uint32_t>::max() - op.id.clock) {
             return false;
         }
         op.text.assign(reinterpret_cast<const char*>(data.data()), static_cast<size_t>(text_len));
@@ -1051,43 +1092,145 @@ bool YataDoc::apply_compact_snapshot(std::span<const uint8_t> data) {
         return false;
     }
 
-    for (const auto& [cid, clock] : sv_opt->entries()) {
-        state_vector_.update(cid, clock);
-        if (cid == client_id_ && clock >= next_local_clock_) {
-            next_local_clock_ = clock + 1;
+    std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> seen_ranges;
+    for (const auto& sb : blocks) {
+        uint32_t start = sb.op.id.clock;
+        uint32_t end = start + static_cast<uint32_t>(sb.op.text.size());
+        seen_ranges[sb.op.id.client_id].emplace_back(start, end);
+    }
+    for (auto& [cid, ranges] : seen_ranges) {
+        (void)cid;
+        std::sort(ranges.begin(), ranges.end());
+        for (size_t i = 1; i < ranges.size(); ++i) {
+            if (ranges[i].first < ranges[i - 1].second) {
+                return false;
+            }
         }
     }
 
-    for (const auto& sb : blocks) {
-        if (has_id(sb.op.id)) {
-            continue;
-        }
-        Block* prev_blk = nullptr;
-        if (sb.op.left_origin.has_value()) {
-            auto [lblk, loff] = find_block_at(*sb.op.left_origin);
-            if (lblk != nullptr) {
-                if (loff + 1 < lblk->text.size()) {
-                    split_block(lblk, loff + 1);
-                }
-                prev_blk = lblk;
+    for (const auto& [cid, clock] : sv_opt->entries()) {
+        state_vector_.update(cid, clock);
+        if (cid == client_id_ && clock >= next_local_clock_) {
+            if (clock < std::numeric_limits<uint32_t>::max()) {
+                next_local_clock_ = clock + 1;
             } else {
-                prev_blk = nullptr;
-                const LeafNode* cur_leaf = head_leaf_;
-                while (cur_leaf != nullptr) {
-                    if (!cur_leaf->blocks.empty()) {
-                        prev_blk = cur_leaf->blocks.back();
-                    }
-                    cur_leaf = cur_leaf->next;
-                }
+                next_local_clock_ = clock;
             }
         }
+    }
+
+    std::vector<Block*> inserted;
+    inserted.reserve(blocks.size());
+    Block* prev_blk = nullptr;
+    for (const auto& sb : blocks) {
         Block* nb = allocate_block(sb.op.id, sb.op.left_origin, sb.op.right_origin, sb.op.text, sb.deleted);
+        client_blocks_[nb->id.client_id].emplace(nb->id.clock, nb);
         insert_block_after(prev_blk, nb);
+        prev_blk = nb;
         if (sb.deleted) {
             total_tombstone_chars_ += sb.op.text.size();
         } else {
             total_active_chars_ += sb.op.text.size();
         }
+        inserted.push_back(nb);
+    }
+
+    std::vector<bool> attached(inserted.size(), false);
+    std::unordered_map<const Block*, size_t> block_index;
+    block_index.reserve(inserted.size());
+    for (size_t i = 0; i < inserted.size(); ++i) {
+        block_index.emplace(inserted[i], i);
+    }
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (size_t i = 0; i < inserted.size(); ++i) {
+            if (attached[i]) {
+                continue;
+            }
+            Block* nb = inserted[i];
+            Block* left_blk = nullptr;
+            bool left_ready = true;
+            if (nb->left_origin.has_value()) {
+                auto [lb, loff] = find_block_at(*nb->left_origin);
+                if (lb != nullptr) {
+                    left_blk = lb;
+                    left_ready = (lb != nb) && (loff + 1 == lb->text.size());
+                }
+            }
+            Block* right_blk = nullptr;
+            bool right_ready = true;
+            if (nb->right_origin.has_value()) {
+                auto [rb, roff] = find_block_at(*nb->right_origin);
+                if (rb != nullptr) {
+                    right_blk = rb;
+                    right_ready = (rb != nb) && (roff == 0);
+                }
+            }
+            if (!left_ready || !right_ready) {
+                continue;
+            }
+            if (left_blk == nullptr && right_blk == nullptr) {
+                nb->parent_blk = nullptr;
+                nb->side_left = false;
+                root_children_.push_back(nb);
+                attached[i] = true;
+                progress = true;
+                continue;
+            }
+            if (left_blk != nullptr && right_blk == nullptr) {
+                if (!attached[block_index.at(left_blk)]) {
+                    continue;
+                }
+                nb->parent_blk = left_blk;
+                nb->side_left = false;
+                left_blk->right_children.push_back(nb);
+                attached[i] = true;
+                progress = true;
+                continue;
+            }
+            if (left_blk == nullptr && right_blk != nullptr) {
+                if (!attached[block_index.at(right_blk)]) {
+                    continue;
+                }
+                nb->parent_blk = right_blk;
+                nb->side_left = true;
+                right_blk->left_children.push_back(nb);
+                attached[i] = true;
+                progress = true;
+                continue;
+            }
+            if (!attached[block_index.at(left_blk)] || !attached[block_index.at(right_blk)]) {
+                continue;
+            }
+            if (is_descendant(right_blk, left_blk)) {
+                nb->parent_blk = right_blk;
+                nb->side_left = true;
+                right_blk->left_children.push_back(nb);
+            } else {
+                nb->parent_blk = left_blk;
+                nb->side_left = false;
+                left_blk->right_children.push_back(nb);
+            }
+            attached[i] = true;
+            progress = true;
+        }
+    }
+
+    for (size_t i = 0; i < inserted.size(); ++i) {
+        if (!attached[i]) {
+            Block* nb = inserted[i];
+            nb->parent_blk = nullptr;
+            nb->side_left = false;
+            root_children_.push_back(nb);
+        }
+    }
+
+    auto by_id = [](const Block* a, const Block* b) { return a->id < b->id; };
+    std::sort(root_children_.begin(), root_children_.end(), by_id);
+    for (Block* nb : inserted) {
+        std::sort(nb->left_children.begin(), nb->left_children.end(), by_id);
+        std::sort(nb->right_children.begin(), nb->right_children.end(), by_id);
     }
 
     return true;

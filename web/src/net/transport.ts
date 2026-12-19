@@ -53,7 +53,7 @@ interface SignalingInbound {
 interface BroadcastEnvelope {
   from: string;
   to?: string;
-  kind: 'hello' | 'frame';
+  kind: 'hello' | 'bye' | 'frame';
   frame?: ArrayBuffer;
 }
 
@@ -227,6 +227,12 @@ export class P2PTransport {
   private readonly peers = new Map<string, PeerLink>();
   private readonly broadcastPeers = new Set<string>();
   private readonly peerStateVectors = new Map<string, Map<bigint, number>>();
+  private readonly lastSvReplyAt = new Map<string, number>();
+  private readonly signalQueues = new Map<string, Promise<void>>();
+  private readonly chunkAssemblies = new Map<string, { total: number; received: number; parts: (Uint8Array | null)[]; createdAt: number }>();
+  private nextChunkMsgId = 1;
+  private signalingReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private signalingReconnectDelayMs = 1000;
   private readonly trafficListeners = new Set<(event: TrafficEvent) => void>();
 
   private offline = false;
@@ -370,6 +376,10 @@ export class P2PTransport {
   disconnect(): void {
     this.closed = true;
     this.flushReorderBuffer();
+    if (this.signalingReconnectTimer !== null) {
+      clearTimeout(this.signalingReconnectTimer);
+      this.signalingReconnectTimer = null;
+    }
 
     if (this.ws) {
       this.ws.close();
@@ -380,6 +390,10 @@ export class P2PTransport {
       this.relayWs = null;
     }
     if (this.bc) {
+      try {
+        this.bc.postMessage({ from: this.peerId, kind: 'bye' } satisfies BroadcastEnvelope);
+      } catch {
+      }
       this.bc.close();
       this.bc = null;
     }
@@ -389,6 +403,9 @@ export class P2PTransport {
     this.peers.clear();
     this.broadcastPeers.clear();
     this.peerStateVectors.clear();
+    this.lastSvReplyAt.clear();
+    this.signalQueues.clear();
+    this.chunkAssemblies.clear();
     this.notifyPeersChanged();
     this.onStatusChange?.('disconnected');
   }
@@ -409,17 +426,25 @@ export class P2PTransport {
     void this.encryptAndSendAll(FRAME_PRESENCE, jsonBytes, 'presence', false);
   }
 
+  private async encryptTaggedFrame(tag: number, payload: Uint8Array): Promise<Uint8Array | null> {
+    if (!this.cryptoKey) {
+      return null;
+    }
+    const aad = new Uint8Array([tag]);
+    const body = await encryptFramePayload(this.cryptoKey, payload, aad);
+    return encodeFrame(tag, body);
+  }
+
   private async encryptAndSendAll(
     tag: number,
     payload: Uint8Array,
     kind: FrameKind,
     reliable: boolean,
   ): Promise<void> {
-    const body = this.cryptoKey ? await encryptFramePayload(this.cryptoKey, payload) : payload;
-    if (this.closed) {
+    const frame = await this.encryptTaggedFrame(tag, payload);
+    if (!frame || this.closed) {
       return;
     }
-    const frame = encodeFrame(tag, body);
     this.sendFrameToAll(frame, kind, reliable);
   }
 
@@ -457,13 +482,24 @@ export class P2PTransport {
       if (msg.to && msg.to !== this.peerId) {
         return;
       }
+      if (msg.kind === 'bye') {
+        if (this.broadcastPeers.delete(msg.from)) {
+          this.peerStateVectors.delete(msg.from);
+          this.lastSvReplyAt.delete(msg.from);
+          this.notifyPeersChanged();
+        }
+        return;
+      }
+      if (this.offline) {
+        return;
+      }
       if (msg.kind === 'hello') {
         const isNew = !this.broadcastPeers.has(msg.from);
         this.broadcastPeers.add(msg.from);
         if (isNew) {
           this.notifyPeersChanged();
           this.postBroadcast({ from: this.peerId, to: msg.from, kind: 'hello' });
-          void this.syncPeer(msg.from);
+          void this.syncPeer(msg.from).catch(() => undefined);
         }
         return;
       }
@@ -479,7 +515,7 @@ export class P2PTransport {
   }
 
   private postBroadcast(envelope: BroadcastEnvelope): void {
-    if (!this.bc || this.closed) {
+    if (!this.bc || this.closed || this.offline) {
       return;
     }
     this.bc.postMessage(envelope);
@@ -537,8 +573,11 @@ export class P2PTransport {
         ws.close();
         return;
       }
-      this.onStatusChange?.('connected');
+      this.signalingReconnectDelayMs = 1000;
       ws.send(JSON.stringify({ type: 'join-room', roomId: this.roomId, peerId: this.peerId }));
+      if (this.getConnectedPeers().length > 0) {
+        this.onStatusChange?.('connected');
+      }
     };
 
     ws.onmessage = (event) => {
@@ -548,24 +587,35 @@ export class P2PTransport {
       } catch {
         return;
       }
+      if (!msg || typeof msg !== 'object') {
+        return;
+      }
       if (msg.type === 'room-peers' && Array.isArray(msg.peers)) {
         for (const remoteId of msg.peers) {
-          if (remoteId !== this.peerId) {
-            void this.ensurePeerConnection(remoteId, this.peerId < remoteId);
+          if (typeof remoteId === 'string' && remoteId !== this.peerId) {
+            void this.ensurePeerConnection(remoteId, this.peerId < remoteId).catch(() => undefined);
           }
         }
-      } else if (msg.type === 'peer-joined' && msg.peerId && msg.peerId !== this.peerId) {
-        void this.ensurePeerConnection(msg.peerId, this.peerId < msg.peerId);
-      } else if (msg.type === 'peer-left' && msg.peerId) {
+      } else if (msg.type === 'peer-joined' && typeof msg.peerId === 'string' && msg.peerId !== this.peerId) {
+        void this.ensurePeerConnection(msg.peerId, this.peerId < msg.peerId).catch(() => undefined);
+      } else if (msg.type === 'peer-left' && typeof msg.peerId === 'string') {
         this.peerStateVectors.delete(msg.peerId);
+        this.lastSvReplyAt.delete(msg.peerId);
+        this.signalQueues.delete(msg.peerId);
         const link = this.peers.get(msg.peerId);
         if (link) {
           this.closePeerLink(link);
           this.peers.delete(msg.peerId);
           this.notifyPeersChanged();
         }
-      } else if (msg.type === 'signal' && msg.from && msg.data) {
-        void this.handleSignal(msg.from, msg.data);
+      } else if (msg.type === 'signal' && typeof msg.from === 'string' && msg.data && typeof msg.data === 'object') {
+        const fromId = msg.from;
+        const signalData = msg.data;
+        const prev = this.signalQueues.get(fromId) ?? Promise.resolve();
+        const next = prev
+          .then(() => this.handleSignal(fromId, signalData))
+          .catch(() => undefined);
+        this.signalQueues.set(fromId, next);
       }
     };
 
@@ -574,12 +624,22 @@ export class P2PTransport {
         this.ws = null;
       }
       if (!this.closed && !this.bc) {
-        this.onStatusChange?.('disconnected');
+        this.onStatusChange?.(this.getConnectedPeers().length > 0 ? 'connected' : 'disconnected');
+      }
+      if (!this.closed && this.signalingReconnectTimer === null) {
+        const delay = this.signalingReconnectDelayMs;
+        this.signalingReconnectDelayMs = Math.min(30000, delay * 2);
+        this.signalingReconnectTimer = setTimeout(() => {
+          this.signalingReconnectTimer = null;
+          if (!this.closed && !this.ws && this.signalingUrl) {
+            this.initSignaling(this.signalingUrl);
+          }
+        }, delay);
       }
     };
 
     ws.onerror = () => {
-      if (!this.bc) {
+      if (!this.bc && this.getConnectedPeers().length === 0) {
         this.onStatusChange?.('disconnected');
       }
     };
@@ -637,10 +697,14 @@ export class P2PTransport {
       try {
         link.makingOffer = true;
         const offer = await pc.createOffer();
+        if (this.closed || pc.connectionState === 'closed') {
+          return link;
+        }
         await pc.setLocalDescription(offer);
-        if (pc.localDescription) {
+        if (!this.closed && pc.localDescription) {
           this.sendSignal(remoteId, { sdp: pc.localDescription.toJSON() });
         }
+      } catch {
       } finally {
         link.makingOffer = false;
       }
@@ -652,20 +716,35 @@ export class P2PTransport {
   private attachDataChannel(link: PeerLink, channel: RTCDataChannel): void {
     channel.binaryType = 'arraybuffer';
     if (channel.label === 'crdt') {
+      if (link.reliable && link.reliable !== channel) {
+        try {
+          link.reliable.close();
+        } catch {
+        }
+      }
       link.reliable = channel;
     } else if (channel.label === 'presence') {
+      if (link.unreliable && link.unreliable !== channel) {
+        try {
+          link.unreliable.close();
+        } catch {
+        }
+      }
       link.unreliable = channel;
     }
 
     channel.onopen = () => {
       if (channel === link.reliable) {
+        this.onStatusChange?.('connected');
         this.notifyPeersChanged();
-        void this.syncPeer(link.peerId);
+        void this.syncPeer(link.peerId).catch(() => undefined);
       }
     };
 
     channel.onclose = () => {
       if (channel === link.reliable) {
+        this.peerStateVectors.delete(link.peerId);
+        this.lastSvReplyAt.delete(link.peerId);
         this.notifyPeersChanged();
       }
     };
@@ -693,9 +772,15 @@ export class P2PTransport {
         return;
       }
 
+      if (offerCollision) {
+        await pc.setLocalDescription({ type: 'rollback' });
+      }
       await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
       for (const candidate of link.pendingCandidates.splice(0)) {
-        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        } catch {
+        }
       }
 
       if (data.sdp.type === 'offer') {
@@ -739,11 +824,10 @@ export class P2PTransport {
       return;
     }
     const sv = await this.sync.getStateVector();
-    const body = this.cryptoKey ? await encryptFramePayload(this.cryptoKey, sv) : sv;
-    if (this.closed) {
+    const frame = await this.encryptTaggedFrame(FRAME_STATE_VECTOR, sv);
+    if (!frame || this.closed) {
       return;
     }
-    const frame = encodeFrame(FRAME_STATE_VECTOR, body);
     this.sendFrameToPeer(peerId, frame, 'state-vector', true);
   }
 
@@ -775,9 +859,8 @@ export class P2PTransport {
       const rtcLink = this.peers.get(peerId);
       const rtcChannel = reliable ? rtcLink?.reliable : (rtcLink?.unreliable ?? rtcLink?.reliable);
       if (rtcChannel && rtcChannel.readyState === 'open') {
-        const copy = frame.slice();
-        rtcChannel.send(copy.buffer);
-        this.emitTraffic('out', kind, copy.byteLength, peerId);
+        this.sendRtcFrame(rtcChannel, frame);
+        this.emitTraffic('out', kind, frame.byteLength, peerId);
         return;
       }
       if (this.bc && this.broadcastPeers.has(peerId)) {
@@ -831,8 +914,101 @@ export class P2PTransport {
     }
   }
 
+  private sendRtcFrame(channel: RTCDataChannel, frame: Uint8Array): void {
+    const MAX_CHUNK_BYTES = 16384;
+    const FRAME_CHUNK_TAG = 0x04;
+    if (frame.byteLength <= MAX_CHUNK_BYTES) {
+      try {
+        channel.send(frame.slice().buffer);
+      } catch {
+        return;
+      }
+      return;
+    }
+    const payloadBudget = MAX_CHUNK_BYTES - 9;
+    const total = Math.ceil(frame.byteLength / payloadBudget);
+    if (total > 4096) {
+      return;
+    }
+    const msgId = this.nextChunkMsgId++;
+    for (let i = 0; i < total; i += 1) {
+      const start = i * payloadBudget;
+      const end = Math.min(frame.byteLength, start + payloadBudget);
+      const chunk = new Uint8Array(9 + (end - start));
+      chunk[0] = FRAME_CHUNK_TAG;
+      const view = new DataView(chunk.buffer);
+      view.setUint32(1, msgId >>> 0, true);
+      view.setUint16(5, i, true);
+      view.setUint16(7, total, true);
+      chunk.set(frame.subarray(start, end), 9);
+      try {
+        channel.send(chunk.buffer);
+      } catch {
+        return;
+      }
+    }
+  }
+
+  private reassembleChunk(peerId: string, frame: Uint8Array): Uint8Array | null {
+    if (frame.byteLength < 9) {
+      return null;
+    }
+    const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    const msgId = view.getUint32(1, true);
+    const index = view.getUint16(5, true);
+    const total = view.getUint16(7, true);
+    if (total === 0 || total > 4096 || index >= total) {
+      return null;
+    }
+    const now = Date.now();
+    for (const [k, entry] of this.chunkAssemblies.entries()) {
+      if (now - entry.createdAt > 30000) {
+        this.chunkAssemblies.delete(k);
+      }
+    }
+    const key = `${peerId}:${msgId}`;
+    let entry = this.chunkAssemblies.get(key);
+    if (!entry) {
+      if (this.chunkAssemblies.size >= 64) {
+        return null;
+      }
+      entry = { total, received: 0, parts: new Array<Uint8Array | null>(total).fill(null), createdAt: now };
+      this.chunkAssemblies.set(key, entry);
+    }
+    if (entry.total !== total || entry.parts[index] !== null) {
+      return null;
+    }
+    entry.parts[index] = frame.slice(9);
+    entry.received += 1;
+    if (entry.received < entry.total) {
+      return null;
+    }
+    this.chunkAssemblies.delete(key);
+    let totalLen = 0;
+    for (const p of entry.parts) {
+      totalLen += p?.byteLength ?? 0;
+    }
+    const merged = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const p of entry.parts) {
+      if (p) {
+        merged.set(p, offset);
+        offset += p.byteLength;
+      }
+    }
+    return merged;
+  }
+
   private handleInboundRaw(peerId: string, frame: Uint8Array): void {
-    void this.processInboundRaw(peerId, frame);
+    if (frame.byteLength > 0 && frame[0] === 0x04) {
+      const assembled = this.reassembleChunk(peerId, frame);
+      if (!assembled) {
+        return;
+      }
+      void this.processInboundRaw(peerId, assembled).catch(() => undefined);
+      return;
+    }
+    void this.processInboundRaw(peerId, frame).catch(() => undefined);
   }
 
   private async processInboundRaw(peerId: string, frame: Uint8Array): Promise<void> {
@@ -847,7 +1023,12 @@ export class P2PTransport {
     const rawPayload = frame.subarray(1);
     this.emitTraffic('in', kind, frame.byteLength, peerId);
 
-    const payload = this.cryptoKey ? await decryptFramePayload(this.cryptoKey, rawPayload) : rawPayload;
+    if (!this.cryptoKey) {
+      this.decryptFailures += 1;
+      this.onDecryptError?.(this.decryptFailures);
+      return;
+    }
+    const payload = await decryptFramePayload(this.cryptoKey, rawPayload, new Uint8Array([tag]));
     if (!payload) {
       this.decryptFailures += 1;
       this.onDecryptError?.(this.decryptFailures);
@@ -885,9 +1066,8 @@ export class P2PTransport {
     }
     const delta = await this.sync.getDeltaForStateVector(remoteSv);
     if (delta.byteLength > 0 && !this.closed) {
-      const body = this.cryptoKey ? await encryptFramePayload(this.cryptoKey, delta) : delta;
-      if (!this.closed) {
-        const frame = encodeFrame(FRAME_DELTA, body);
+      const frame = await this.encryptTaggedFrame(FRAME_DELTA, delta);
+      if (frame && !this.closed) {
         this.sendFrameToPeer(peerId, frame, 'delta', true);
       }
     }
@@ -895,9 +1075,14 @@ export class P2PTransport {
       const localSvBytes = await this.sync.getStateVector();
       const localMap = decodeStateVectorBytes(localSvBytes);
       if (localMap && svHasNewerOps(parsedSv, localMap)) {
-        const svBody = this.cryptoKey ? await encryptFramePayload(this.cryptoKey, localSvBytes) : localSvBytes;
-        if (!this.closed && !this.offline) {
-          this.sendFrameToPeer(peerId, encodeFrame(FRAME_STATE_VECTOR, svBody), 'state-vector', true);
+        const now = Date.now();
+        const prev = this.lastSvReplyAt.get(peerId) ?? 0;
+        if (now - prev >= 500) {
+          this.lastSvReplyAt.set(peerId, now);
+          const svFrame = await this.encryptTaggedFrame(FRAME_STATE_VECTOR, localSvBytes);
+          if (svFrame && !this.closed && !this.offline) {
+            this.sendFrameToPeer(peerId, svFrame, 'state-vector', true);
+          }
         }
       }
     }

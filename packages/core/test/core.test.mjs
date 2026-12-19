@@ -83,3 +83,32 @@ test('ZorvMap, ZorvList, and MarkSet WASM wrappers', async () => {
   m1.destroy();
   m2.destroy();
 });
+
+test('ZorvDoc maps UTF-16 indices accurately for non-ASCII and emoji text', async () => {
+  const d1 = await ZorvDoc.create(1n);
+  const d2 = await ZorvDoc.create(2n);
+
+  d2.applyDelta(d1.insert(0, 'café😀!'));
+  assert.equal(d1.getText(), 'café😀!');
+
+  d2.applyDelta(d1.insert(6, 'X'));
+  assert.equal(d1.getText(), 'café😀X!');
+  assert.equal(d2.getText(), 'café😀X!');
+
+  d2.applyDelta(d1.delete(4, 2));
+  assert.equal(d1.getText(), 'caféX!');
+  assert.equal(d2.getText(), 'caféX!');
+
+  d2.applyDelta(d1.delete(3, 1));
+  assert.equal(d1.getText(), 'cafX!');
+  assert.equal(d2.getText(), 'cafX!');
+
+  d2.applyDelta(d1.insert(1, '中'));
+  assert.equal(d1.getText(), 'c中afX!');
+  d2.applyDelta(d1.insert(2, '—'));
+  assert.equal(d1.getText(), 'c中—afX!');
+  assert.equal(d2.getText(), 'c中—afX!');
+
+  d1.destroy();
+  d2.destroy();
+});
