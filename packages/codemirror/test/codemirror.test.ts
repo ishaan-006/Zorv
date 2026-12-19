@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EditorState } from '@codemirror/state';
-import { computeMinimalDiff, remoteSyncAnnotation, type LocalTextChange } from '../dist/index.js';
+import {
+  computeMinimalDiff,
+  remoteCursorsField,
+  remoteSyncAnnotation,
+  setRemoteCursorsEffect,
+  type LocalTextChange,
+} from '../dist/index.js';
 
-test('computeMinimalDiff computes tight change ranges', () => {
+test('computeMinimalDiff computes tight change ranges and preserves surrogate pairs', () => {
   assert.equal(computeMinimalDiff('abc', 'abc'), null);
   assert.deepEqual(computeMinimalDiff('hello world', 'hello zorv world'), {
     from: 6,
@@ -15,6 +21,22 @@ test('computeMinimalDiff computes tight change ranges', () => {
     to: 11,
     insert: '',
   });
+  assert.deepEqual(computeMinimalDiff('😀', '😁'), {
+    from: 0,
+    to: 2,
+    insert: '😁',
+  });
+});
+
+test('remoteCursorsField sanitizes NaN and applies the last effect', () => {
+  const state = EditorState.create({ doc: 'hello', extensions: [remoteCursorsField] });
+  const tr = state.update({
+    effects: [
+      setRemoteCursorsEffect.of([{ peerId: 'peer-1', cursor: Number.NaN, color: '#fff' }]),
+      setRemoteCursorsEffect.of([{ peerId: 'peer-2', cursor: 3, color: '#000' }]),
+    ],
+  });
+  assert.equal(tr.state.field(remoteCursorsField).size, 1);
 });
 
 test('remoteSyncAnnotation distinguishes remote sync from local edits', () => {
