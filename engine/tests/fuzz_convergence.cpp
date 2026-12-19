@@ -452,6 +452,18 @@ void test_zorv_map_and_list(TestRunner& tr) {
     CHECK(tr, crdt::codec::apply_list_delta(l2, ld1_b));
     CHECK(tr, l1.items() == l2.items());
     CHECK(tr, l1.size() == 4);
+
+    crdt::ZorvList col(1);
+    uint64_t c1 = 1ULL;
+    uint64_t mult = 11400714819323198485ULL;
+    uint64_t inv = mult;
+    for (int i = 0; i < 6; ++i) {
+        inv *= 2ULL - mult * inv;
+    }
+    uint64_t c2 = ((c1 * mult) ^ 1ULL) * inv;
+    CHECK(tr, col.integrate(crdt::ListOp{crdt::ListOp::Kind::Insert, ItemId{c1, 0}, std::nullopt, std::nullopt, "first"}));
+    CHECK(tr, col.integrate(crdt::ListOp{crdt::ListOp::Kind::Insert, ItemId{c2, 1}, std::nullopt, std::nullopt, "second"}));
+    CHECK(tr, col.size() == 2);
 }
 
 void test_rich_text_marks(TestRunner& tr) {

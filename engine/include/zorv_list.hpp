@@ -84,7 +84,7 @@ public:
 
     bool integrate(const ListOp& op) {
         if (op.kind == ListOp::Kind::Delete) {
-            auto it = by_id_.find(id_key(op.id));
+            auto it = by_id_.find(op.id);
             if (it == by_id_.end() || it->second->deleted) {
                 return false;
             }
@@ -92,13 +92,13 @@ public:
             return true;
         }
 
-        if (by_id_.find(id_key(op.id)) != by_id_.end()) {
+        if (by_id_.find(op.id) != by_id_.end()) {
             return false;
         }
-        if (op.left_origin.has_value() && by_id_.find(id_key(*op.left_origin)) == by_id_.end()) {
+        if (op.left_origin.has_value() && by_id_.find(*op.left_origin) == by_id_.end()) {
             return false;
         }
-        if (op.right_origin.has_value() && by_id_.find(id_key(*op.right_origin)) == by_id_.end()) {
+        if (op.right_origin.has_value() && by_id_.find(*op.right_origin) == by_id_.end()) {
             return false;
         }
 
@@ -108,11 +108,11 @@ public:
 
         size_t left_idx = 0;
         if (op.left_origin.has_value()) {
-            left_idx = order_index_of(by_id_.at(id_key(*op.left_origin))) + 1;
+            left_idx = order_index_of(by_id_.at(*op.left_origin)) + 1;
         }
         size_t right_idx = total_nodes_;
         if (op.right_origin.has_value()) {
-            right_idx = order_index_of(by_id_.at(id_key(*op.right_origin)));
+            right_idx = order_index_of(by_id_.at(*op.right_origin));
         }
 
         size_t insert_pos = left_idx;
@@ -123,10 +123,10 @@ public:
                 for (size_t k = leaf_pos; k < leaf->nodes.size() && i < right_idx; ++k, ++i) {
                     const Node* o = leaf->nodes[k];
                     size_t o_left = o->left_origin.has_value()
-                        ? order_index_of(by_id_.at(id_key(*o->left_origin))) + 1
+                        ? order_index_of(by_id_.at(*o->left_origin)) + 1
                         : 0;
                     size_t o_right = o->right_origin.has_value()
-                        ? order_index_of(by_id_.at(id_key(*o->right_origin)))
+                        ? order_index_of(by_id_.at(*o->right_origin))
                         : total_nodes_;
 
                     if (o_left < left_idx) {
@@ -159,7 +159,7 @@ public:
 
         pool_.push_back(Node{op.id, op.left_origin, op.right_origin, op.value, false, nullptr, 0});
         Node* node_ptr = &pool_.back();
-        by_id_.emplace(id_key(op.id), node_ptr);
+        by_id_.emplace(op.id, node_ptr);
         insert_at_order_index(insert_pos, node_ptr);
         return true;
     }
@@ -277,11 +277,15 @@ private:
     LeafNode* head_leaf_ = nullptr;
     size_t total_nodes_ = 0;
     size_t total_active_ = 0;
-    std::unordered_map<uint64_t, Node*> by_id_;
+    struct ItemIdHash {
+        size_t operator()(const ItemId& id) const noexcept {
+            uint64_t h1 = id.client_id * 11400714819323198485ULL;
+            uint64_t h2 = static_cast<uint64_t>(id.clock) * 14029467366897019727ULL;
+            return static_cast<size_t>(h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)));
+        }
+    };
 
-    static uint64_t id_key(ItemId id) {
-        return (id.client_id * 11400714819323198485ULL) ^ static_cast<uint64_t>(id.clock);
-    }
+    std::unordered_map<ItemId, Node*, ItemIdHash> by_id_;
 
     LeafNode* allocate_leaf() {
         auto leaf = std::make_unique<LeafNode>();
