@@ -227,6 +227,9 @@ export class P2PTransport {
   private readonly peers = new Map<string, PeerLink>();
   private readonly broadcastPeers = new Set<string>();
   private readonly peerStateVectors = new Map<string, Map<bigint, number>>();
+  private readonly lastSvReplyAt = new Map<string, number>();
+  private readonly chunkAssemblies = new Map<string, { total: number; received: number; parts: (Uint8Array | null)[]; createdAt: number }>();
+  private nextChunkMsgId = 1;
   private readonly trafficListeners = new Set<(event: TrafficEvent) => void>();
 
   private offline = false;
@@ -782,9 +785,8 @@ export class P2PTransport {
       const rtcLink = this.peers.get(peerId);
       const rtcChannel = reliable ? rtcLink?.reliable : (rtcLink?.unreliable ?? rtcLink?.reliable);
       if (rtcChannel && rtcChannel.readyState === 'open') {
-        const copy = frame.slice();
-        rtcChannel.send(copy.buffer);
-        this.emitTraffic('out', kind, copy.byteLength, peerId);
+        this.sendRtcFrame(rtcChannel, frame);
+        this.emitTraffic('out', kind, frame.byteLength, peerId);
         return;
       }
       if (this.bc && this.broadcastPeers.has(peerId)) {
@@ -838,7 +840,100 @@ export class P2PTransport {
     }
   }
 
+  private sendRtcFrame(channel: RTCDataChannel, frame: Uint8Array): void {
+    const MAX_CHUNK_BYTES = 16384;
+    const FRAME_CHUNK_TAG = 0x04;
+    if (frame.byteLength <= MAX_CHUNK_BYTES) {
+      try {
+        channel.send(frame.slice().buffer);
+      } catch {
+        return;
+      }
+      return;
+    }
+    const payloadBudget = MAX_CHUNK_BYTES - 9;
+    const total = Math.ceil(frame.byteLength / payloadBudget);
+    if (total > 4096) {
+      return;
+    }
+    const msgId = this.nextChunkMsgId++;
+    for (let i = 0; i < total; i += 1) {
+      const start = i * payloadBudget;
+      const end = Math.min(frame.byteLength, start + payloadBudget);
+      const chunk = new Uint8Array(9 + (end - start));
+      chunk[0] = FRAME_CHUNK_TAG;
+      const view = new DataView(chunk.buffer);
+      view.setUint32(1, msgId >>> 0, true);
+      view.setUint16(5, i, true);
+      view.setUint16(7, total, true);
+      chunk.set(frame.subarray(start, end), 9);
+      try {
+        channel.send(chunk.buffer);
+      } catch {
+        return;
+      }
+    }
+  }
+
+  private reassembleChunk(peerId: string, frame: Uint8Array): Uint8Array | null {
+    if (frame.byteLength < 9) {
+      return null;
+    }
+    const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    const msgId = view.getUint32(1, true);
+    const index = view.getUint16(5, true);
+    const total = view.getUint16(7, true);
+    if (total === 0 || total > 4096 || index >= total) {
+      return null;
+    }
+    const now = Date.now();
+    for (const [k, entry] of this.chunkAssemblies.entries()) {
+      if (now - entry.createdAt > 30000) {
+        this.chunkAssemblies.delete(k);
+      }
+    }
+    const key = `${peerId}:${msgId}`;
+    let entry = this.chunkAssemblies.get(key);
+    if (!entry) {
+      if (this.chunkAssemblies.size >= 64) {
+        return null;
+      }
+      entry = { total, received: 0, parts: new Array<Uint8Array | null>(total).fill(null), createdAt: now };
+      this.chunkAssemblies.set(key, entry);
+    }
+    if (entry.total !== total || entry.parts[index] !== null) {
+      return null;
+    }
+    entry.parts[index] = frame.slice(9);
+    entry.received += 1;
+    if (entry.received < entry.total) {
+      return null;
+    }
+    this.chunkAssemblies.delete(key);
+    let totalLen = 0;
+    for (const p of entry.parts) {
+      totalLen += p?.byteLength ?? 0;
+    }
+    const merged = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const p of entry.parts) {
+      if (p) {
+        merged.set(p, offset);
+        offset += p.byteLength;
+      }
+    }
+    return merged;
+  }
+
   private handleInboundRaw(peerId: string, frame: Uint8Array): void {
+    if (frame.byteLength > 0 && frame[0] === 0x04) {
+      const assembled = this.reassembleChunk(peerId, frame);
+      if (!assembled) {
+        return;
+      }
+      void this.processInboundRaw(peerId, assembled);
+      return;
+    }
     void this.processInboundRaw(peerId, frame);
   }
 
@@ -906,9 +1001,14 @@ export class P2PTransport {
       const localSvBytes = await this.sync.getStateVector();
       const localMap = decodeStateVectorBytes(localSvBytes);
       if (localMap && svHasNewerOps(parsedSv, localMap)) {
-        const svFrame = await this.encryptTaggedFrame(FRAME_STATE_VECTOR, localSvBytes);
-        if (svFrame && !this.closed && !this.offline) {
-          this.sendFrameToPeer(peerId, svFrame, 'state-vector', true);
+        const now = Date.now();
+        const prev = this.lastSvReplyAt.get(peerId) ?? 0;
+        if (now - prev >= 500) {
+          this.lastSvReplyAt.set(peerId, now);
+          const svFrame = await this.encryptTaggedFrame(FRAME_STATE_VECTOR, localSvBytes);
+          if (svFrame && !this.closed && !this.offline) {
+            this.sendFrameToPeer(peerId, svFrame, 'state-vector', true);
+          }
         }
       }
     }
