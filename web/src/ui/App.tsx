@@ -218,57 +218,66 @@ export function App() {
     let cancelled = false;
 
     void enqueue(async () => {
-      const { key: roomKey, status } = await getOrCreateRoomKeyStateFromHash();
-      cryptoKeyRef.current = roomKey;
-      if (!cancelled) {
-        setCryptoKey(roomKey);
-        setRoomKeyStatus(status);
-      }
-      await callWorker({ type: 'init', clientId: identity.clientId });
-      const persisted = await loadRoomState(roomId, roomKey);
-      if (!cancelled && persisted.decryptFailures > 0) {
-        setDecryptFailures((prev) => prev + persisted.decryptFailures);
-      }
-      if (persisted.snapshot && persisted.snapshot.byteLength > 0) {
-        const isCompactSnap =
-          persisted.snapshot.byteLength >= 3 &&
-          persisted.snapshot[0] === 0x5a &&
-          persisted.snapshot[1] === 0x53 &&
-          persisted.snapshot[2] === 0x01;
-        if (isCompactSnap) {
-          await callWorker({ type: 'applyCompactSnapshot', snapshot: persisted.snapshot });
-        } else {
-          await callWorker({ type: 'applyDelta', delta: persisted.snapshot });
+      try {
+        const { key: roomKey, status } = await getOrCreateRoomKeyStateFromHash();
+        cryptoKeyRef.current = roomKey;
+        if (!cancelled) {
+          setCryptoKey(roomKey);
+          setRoomKeyStatus(status);
         }
-      }
-      for (const delta of persisted.deltas) {
-        if (delta.byteLength > 0) {
-          await callWorker({ type: 'applyDelta', delta });
+        await callWorker({ type: 'init', clientId: identity.clientId });
+        const persisted = await loadRoomState(roomId, roomKey);
+        if (!cancelled && persisted.decryptFailures > 0) {
+          setDecryptFailures((prev) => prev + persisted.decryptFailures);
         }
-      }
-      if (persisted.undoState && persisted.undoState.byteLength > 0) {
-        await callWorker({ type: 'deserializeUndo', data: persisted.undoState });
-      }
-      const [textRes, statsRes, undoRes] = await Promise.all([
-        callWorker<Extract<WorkerResponse, { type: 'getText' }>>({ type: 'getText' }),
-        callWorker<Extract<WorkerResponse, { type: 'getStats' }>>({ type: 'getStats' }),
-        callWorker<Extract<WorkerResponse, { type: 'getUndoState' }>>({ type: 'getUndoState' }),
-      ]);
-      if (!cancelled) {
-        setInitialText(textRes.text);
-        setPreviewText(textRes.text);
-        setStats(statsRes.stats);
-        setCanUndo(undoRes.canUndo);
-        setCanRedo(undoRes.canRedo);
-        setReady(true);
+        if (persisted.snapshot && persisted.snapshot.byteLength > 0) {
+          const isCompactSnap =
+            persisted.snapshot.byteLength >= 3 &&
+            persisted.snapshot[0] === 0x5a &&
+            persisted.snapshot[1] === 0x53 &&
+            persisted.snapshot[2] === 0x01;
+          if (isCompactSnap) {
+            await callWorker({ type: 'applyCompactSnapshot', snapshot: persisted.snapshot });
+          } else {
+            await callWorker({ type: 'applyDelta', delta: persisted.snapshot });
+          }
+        }
+        for (const delta of persisted.deltas) {
+          if (delta.byteLength > 0) {
+            await callWorker({ type: 'applyDelta', delta });
+          }
+        }
+        if (persisted.undoState && persisted.undoState.byteLength > 0) {
+          await callWorker({ type: 'deserializeUndo', data: persisted.undoState });
+        }
+        const [textRes, statsRes, undoRes] = await Promise.all([
+          callWorker<Extract<WorkerResponse, { type: 'getText' }>>({ type: 'getText' }),
+          callWorker<Extract<WorkerResponse, { type: 'getStats' }>>({ type: 'getStats' }),
+          callWorker<Extract<WorkerResponse, { type: 'getUndoState' }>>({ type: 'getUndoState' }),
+        ]);
+        if (!cancelled) {
+          setInitialText(textRes.text);
+          setPreviewText(textRes.text);
+          setStats(statsRes.stats);
+          setCanUndo(undoRes.canUndo);
+          setCanRedo(undoRes.canRedo);
+          setReady(true);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Failed to initialize CRDT session:', err);
+          setReady(true);
+        }
       }
     });
 
     return () => {
       cancelled = true;
-      void callWorker({ type: 'destroy' }).catch(() => undefined);
       worker.terminate();
       workerRef.current = null;
+      for (const entry of pendingRef.current.values()) {
+        entry.reject(new Error('CRDT worker terminated'));
+      }
       pendingRef.current.clear();
     };
   }, [callWorker, enqueue, identity.clientId, roomId]);
@@ -388,7 +397,11 @@ export function App() {
             });
             if (delRes.delta.byteLength > 0) {
               transportRef.current?.broadcastDelta(delRes.delta);
-              await persistAndCompact(delRes.delta);
+              try {
+                await persistAndCompact(delRes.delta);
+              } catch (err) {
+                console.error('Failed to persist delete delta:', err);
+              }
             }
           }
           if (change.inserted.length > 0) {
@@ -399,7 +412,11 @@ export function App() {
             });
             if (insRes.delta.byteLength > 0) {
               transportRef.current?.broadcastDelta(insRes.delta);
-              await persistAndCompact(insRes.delta);
+              try {
+                await persistAndCompact(insRes.delta);
+              } catch (err) {
+                console.error('Failed to persist insert delta:', err);
+              }
             }
           }
           deltaOffset += change.inserted.length - delLen;
