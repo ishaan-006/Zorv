@@ -10,6 +10,9 @@ function toBase64Url(bytes: Uint8Array): string {
 }
 
 function fromBase64Url(b64url: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(b64url)) {
+    return null;
+  }
   try {
     const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64url.length + 3) % 4);
     const binary = atob(padded);
@@ -59,9 +62,11 @@ export async function getOrCreateRoomKeyStateFromHash(): Promise<{
   const url = new URL(window.location.href);
   const hashRaw = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
   const hashParams = new URLSearchParams(hashRaw);
-  const existing = hashParams.get('key')?.trim();
-
-  if (existing) {
+  if (hashParams.has('key')) {
+    const existing = hashParams.get('key')?.trim() ?? '';
+    if (!existing) {
+      return { key: null, status: 'missing-or-invalid' };
+    }
     const imported = await importKeyBase64Url(existing);
     return { key: imported, status: imported ? 'active' : 'missing-or-invalid' };
   }
@@ -79,26 +84,34 @@ export async function getOrCreateRoomKeyFromHash(): Promise<CryptoKey | null> {
   return key;
 }
 
-export async function encryptFramePayload(key: CryptoKey, plaintext: Uint8Array): Promise<Uint8Array> {
+export async function encryptFramePayload(
+  key: CryptoKey,
+  plaintext: Uint8Array,
+  aad?: Uint8Array,
+): Promise<Uint8Array> {
   const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
   const plainBuf = plaintext.slice().buffer;
-  const ciphertext = new Uint8Array(
-    await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plainBuf),
-  );
+  const params: AesGcmParams = aad ? { name: 'AES-GCM', iv, additionalData: aad.slice().buffer } : { name: 'AES-GCM', iv };
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt(params, key, plainBuf));
   const out = new Uint8Array(IV_BYTES + ciphertext.byteLength);
   out.set(iv, 0);
   out.set(ciphertext, IV_BYTES);
   return out;
 }
 
-export async function decryptFramePayload(key: CryptoKey, encrypted: Uint8Array): Promise<Uint8Array | null> {
+export async function decryptFramePayload(
+  key: CryptoKey,
+  encrypted: Uint8Array,
+  aad?: Uint8Array,
+): Promise<Uint8Array | null> {
   if (encrypted.byteLength < IV_BYTES + GCM_TAG_BYTES) {
     return null;
   }
   const iv = encrypted.slice(0, IV_BYTES);
   const ciphertext = encrypted.slice(IV_BYTES);
+  const params: AesGcmParams = aad ? { name: 'AES-GCM', iv, additionalData: aad.slice().buffer } : { name: 'AES-GCM', iv };
   try {
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext.buffer);
+    const plain = await crypto.subtle.decrypt(params, key, ciphertext.buffer);
     return new Uint8Array(plain);
   } catch {
     return null;

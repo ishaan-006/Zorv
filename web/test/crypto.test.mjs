@@ -32,4 +32,12 @@ test('AES-256-GCM roundtrip, wrong-key failure, and tampered ciphertext rejectio
   assert.equal(await decryptFramePayload(key, tampered), null);
 
   assert.equal(await decryptFramePayload(key, encrypted.subarray(0, 10)), null);
+
+  assert.equal(await importKeyBase64Url('abc+def/ghi='), null);
+  const tagA = new Uint8Array([0x02]);
+  const tagB = new Uint8Array([0x01]);
+  const tagged = await encryptFramePayload(key, plaintext, tagA);
+  assert.deepEqual(await decryptFramePayload(key, tagged, tagA), plaintext);
+  assert.equal(await decryptFramePayload(key, tagged, tagB), null);
+  assert.equal(await decryptFramePayload(key, tagged), null);
 });

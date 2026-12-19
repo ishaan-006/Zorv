@@ -132,6 +132,9 @@ export async function appendDelta(
   if (bytes.byteLength === 0) {
     return { recordId: -1, opCount: 0, shouldCompact: false };
   }
+  if (cryptoKey === null) {
+    throw new Error('Refusing to persist unencrypted delta without an active room key');
+  }
   const storedBytes = cryptoKey ? await encryptFramePayload(cryptoKey, bytes) : bytes.slice();
   const db = await openDatabase();
   const tx = db.transaction(STORE_OPS, 'readwrite');
@@ -171,6 +174,10 @@ export async function loadRoomState(
   await transactionDone(tx);
 
   let decryptFailures = 0;
+  if (cryptoKey === null) {
+    const failedCount = (snapshotRec ? 1 : 0) + (snapshotRec?.undoBytes ? 1 : 0) + opRecords.length;
+    return { snapshot: null, undoState: null, deltas: [], opIds: [], decryptFailures: failedCount };
+  }
   let snapshot: Uint8Array | null = snapshotRec ? new Uint8Array(snapshotRec.bytes) : null;
   if (snapshot && cryptoKey) {
     const decSnap = await decryptFramePayload(cryptoKey, snapshot);
@@ -217,6 +224,9 @@ export async function saveSnapshot(
   undoBytes?: Uint8Array,
   compactedOpIds?: ReadonlySet<number>,
 ): Promise<boolean> {
+  if (cryptoKey === null) {
+    throw new Error('Refusing to persist unencrypted snapshot without an active room key');
+  }
   const storedBytes = cryptoKey ? await encryptFramePayload(cryptoKey, snapshotBytes) : snapshotBytes.slice();
   const storedUndo =
     undoBytes && undoBytes.byteLength > 0

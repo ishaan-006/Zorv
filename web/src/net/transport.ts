@@ -409,17 +409,25 @@ export class P2PTransport {
     void this.encryptAndSendAll(FRAME_PRESENCE, jsonBytes, 'presence', false);
   }
 
+  private async encryptTaggedFrame(tag: number, payload: Uint8Array): Promise<Uint8Array | null> {
+    if (!this.cryptoKey) {
+      return null;
+    }
+    const aad = new Uint8Array([tag]);
+    const body = await encryptFramePayload(this.cryptoKey, payload, aad);
+    return encodeFrame(tag, body);
+  }
+
   private async encryptAndSendAll(
     tag: number,
     payload: Uint8Array,
     kind: FrameKind,
     reliable: boolean,
   ): Promise<void> {
-    const body = this.cryptoKey ? await encryptFramePayload(this.cryptoKey, payload) : payload;
-    if (this.closed) {
+    const frame = await this.encryptTaggedFrame(tag, payload);
+    if (!frame || this.closed) {
       return;
     }
-    const frame = encodeFrame(tag, body);
     this.sendFrameToAll(frame, kind, reliable);
   }
 
@@ -739,11 +747,10 @@ export class P2PTransport {
       return;
     }
     const sv = await this.sync.getStateVector();
-    const body = this.cryptoKey ? await encryptFramePayload(this.cryptoKey, sv) : sv;
-    if (this.closed) {
+    const frame = await this.encryptTaggedFrame(FRAME_STATE_VECTOR, sv);
+    if (!frame || this.closed) {
       return;
     }
-    const frame = encodeFrame(FRAME_STATE_VECTOR, body);
     this.sendFrameToPeer(peerId, frame, 'state-vector', true);
   }
 
@@ -847,7 +854,12 @@ export class P2PTransport {
     const rawPayload = frame.subarray(1);
     this.emitTraffic('in', kind, frame.byteLength, peerId);
 
-    const payload = this.cryptoKey ? await decryptFramePayload(this.cryptoKey, rawPayload) : rawPayload;
+    if (!this.cryptoKey) {
+      this.decryptFailures += 1;
+      this.onDecryptError?.(this.decryptFailures);
+      return;
+    }
+    const payload = await decryptFramePayload(this.cryptoKey, rawPayload, new Uint8Array([tag]));
     if (!payload) {
       this.decryptFailures += 1;
       this.onDecryptError?.(this.decryptFailures);
@@ -885,9 +897,8 @@ export class P2PTransport {
     }
     const delta = await this.sync.getDeltaForStateVector(remoteSv);
     if (delta.byteLength > 0 && !this.closed) {
-      const body = this.cryptoKey ? await encryptFramePayload(this.cryptoKey, delta) : delta;
-      if (!this.closed) {
-        const frame = encodeFrame(FRAME_DELTA, body);
+      const frame = await this.encryptTaggedFrame(FRAME_DELTA, delta);
+      if (frame && !this.closed) {
         this.sendFrameToPeer(peerId, frame, 'delta', true);
       }
     }
@@ -895,9 +906,9 @@ export class P2PTransport {
       const localSvBytes = await this.sync.getStateVector();
       const localMap = decodeStateVectorBytes(localSvBytes);
       if (localMap && svHasNewerOps(parsedSv, localMap)) {
-        const svBody = this.cryptoKey ? await encryptFramePayload(this.cryptoKey, localSvBytes) : localSvBytes;
-        if (!this.closed && !this.offline) {
-          this.sendFrameToPeer(peerId, encodeFrame(FRAME_STATE_VECTOR, svBody), 'state-vector', true);
+        const svFrame = await this.encryptTaggedFrame(FRAME_STATE_VECTOR, localSvBytes);
+        if (svFrame && !this.closed && !this.offline) {
+          this.sendFrameToPeer(peerId, svFrame, 'state-vector', true);
         }
       }
     }
