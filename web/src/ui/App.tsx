@@ -113,6 +113,8 @@ export function App() {
   const reqIdRef = useRef(0);
   const pendingRef = useRef(new Map<number, { resolve: (res: WorkerResponse) => void; reject: (err: Error) => void }>());
   const queueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingLocalCountRef = useRef<number>(0);
+  const sawRemoteWhilePendingRef = useRef<boolean>(false);
   const lastCursorSentRef = useRef<number>(0);
 
   const callWorker = useCallback(<T extends WorkerResponse>(req: WorkerRequest): Promise<T> => {
@@ -321,8 +323,11 @@ export function App() {
             });
             if (res.integrated > 0) {
               await persistAndCompact(delta);
+              if (pendingLocalCountRef.current > 0) {
+                sawRemoteWhilePendingRef.current = true;
+              }
             }
-            await refreshStatsAndText(true);
+            await refreshStatsAndText(res.integrated > 0 && pendingLocalCountRef.current === 0);
             return res.integrated;
           }),
       },
@@ -384,44 +389,54 @@ export function App() {
 
   const handleLocalChanges = useCallback(
     (changes: LocalTextChange[]) => {
+      pendingLocalCountRef.current += 1;
       void enqueue(async () => {
-        let deltaOffset = 0;
-        for (const change of changes) {
-          const pos = change.fromA + deltaOffset;
-          const delLen = change.toA - change.fromA;
-          if (delLen > 0) {
-            const delRes = await callWorker<Extract<WorkerResponse, { type: 'localDelete' }>>({
-              type: 'localDelete',
-              index: pos,
-              len: delLen,
-            });
-            if (delRes.delta.byteLength > 0) {
-              transportRef.current?.broadcastDelta(delRes.delta);
-              try {
-                await persistAndCompact(delRes.delta);
-              } catch (err) {
-                console.error('Failed to persist delete delta:', err);
+        try {
+          let deltaOffset = 0;
+          for (const change of changes) {
+            const pos = change.fromA + deltaOffset;
+            const delLen = change.toA - change.fromA;
+            if (delLen > 0) {
+              const delRes = await callWorker<Extract<WorkerResponse, { type: 'localDelete' }>>({
+                type: 'localDelete',
+                index: pos,
+                len: delLen,
+              });
+              if (delRes.delta.byteLength > 0) {
+                transportRef.current?.broadcastDelta(delRes.delta);
+                try {
+                  await persistAndCompact(delRes.delta);
+                } catch (err) {
+                  console.error('Failed to persist delete delta:', err);
+                }
               }
             }
-          }
-          if (change.inserted.length > 0) {
-            const insRes = await callWorker<Extract<WorkerResponse, { type: 'localInsert' }>>({
-              type: 'localInsert',
-              index: pos,
-              text: change.inserted,
-            });
-            if (insRes.delta.byteLength > 0) {
-              transportRef.current?.broadcastDelta(insRes.delta);
-              try {
-                await persistAndCompact(insRes.delta);
-              } catch (err) {
-                console.error('Failed to persist insert delta:', err);
+            if (change.inserted.length > 0) {
+              const insRes = await callWorker<Extract<WorkerResponse, { type: 'localInsert' }>>({
+                type: 'localInsert',
+                index: pos,
+                text: change.inserted,
+              });
+              if (insRes.delta.byteLength > 0) {
+                transportRef.current?.broadcastDelta(insRes.delta);
+                try {
+                  await persistAndCompact(insRes.delta);
+                } catch (err) {
+                  console.error('Failed to persist insert delta:', err);
+                }
               }
             }
+            deltaOffset += change.inserted.length - delLen;
           }
-          deltaOffset += change.inserted.length - delLen;
+        } finally {
+          pendingLocalCountRef.current = Math.max(0, pendingLocalCountRef.current - 1);
+          const needsSync =
+            pendingLocalCountRef.current === 0 && sawRemoteWhilePendingRef.current;
+          if (pendingLocalCountRef.current === 0) {
+            sawRemoteWhilePendingRef.current = false;
+          }
+          await refreshStatsAndText(needsSync);
         }
-        await refreshStatsAndText(false);
       });
     },
     [callWorker, enqueue, persistAndCompact, refreshStatsAndText],
