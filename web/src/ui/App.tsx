@@ -115,6 +115,7 @@ export function App() {
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingLocalCountRef = useRef<number>(0);
   const sawRemoteWhilePendingRef = useRef<boolean>(false);
+  const knownOpIdsRef = useRef<Set<number>>(new Set());
   const lastCursorSentRef = useRef<number>(0);
 
   const callWorker = useCallback(<T extends WorkerResponse>(req: WorkerRequest): Promise<T> => {
@@ -164,7 +165,10 @@ export function App() {
       if (delta.byteLength === 0) {
         return;
       }
-      const { shouldCompact } = await appendDelta(roomId, delta, cryptoKeyRef.current);
+      const { recordId, shouldCompact } = await appendDelta(roomId, delta, cryptoKeyRef.current);
+      if (recordId >= 0) {
+        knownOpIdsRef.current.add(recordId);
+      }
       if (shouldCompact) {
         const svRes = await callWorker<Extract<WorkerResponse, { type: 'getStateVector' }>>({
           type: 'getStateVector',
@@ -180,7 +184,19 @@ export function App() {
           }),
         ]);
         if (snapRes.snapshot.byteLength > 0) {
-          await saveSnapshot(roomId, snapRes.snapshot, cryptoKeyRef.current, undoRes.data);
+          const snapshotOpIds = new Set(knownOpIdsRef.current);
+          const saved = await saveSnapshot(
+            roomId,
+            snapRes.snapshot,
+            cryptoKeyRef.current,
+            undoRes.data,
+            snapshotOpIds,
+          );
+          if (saved) {
+            for (const id of snapshotOpIds) {
+              knownOpIdsRef.current.delete(id);
+            }
+          }
         }
       }
     },
@@ -229,6 +245,7 @@ export function App() {
         }
         await callWorker({ type: 'init', clientId: identity.clientId });
         const persisted = await loadRoomState(roomId, roomKey);
+        knownOpIdsRef.current = new Set(persisted.opIds);
         if (!cancelled && persisted.decryptFailures > 0) {
           setDecryptFailures((prev) => prev + persisted.decryptFailures);
         }
