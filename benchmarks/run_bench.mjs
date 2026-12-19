@@ -1,11 +1,15 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as Y from 'yjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const wasmJsPath = resolve(__dirname, '../web/src/worker/wasm/crdt_engine.js');
-const wasmBinPath = resolve(__dirname, '../web/src/worker/wasm/crdt_engine.wasm');
+const trackedWasmJs = resolve(__dirname, '../packages/core/src/wasm/crdt_engine.js');
+const trackedWasmBin = resolve(__dirname, '../packages/core/src/wasm/crdt_engine.wasm');
+const fallbackWasmJs = resolve(__dirname, '../web/src/worker/wasm/crdt_engine.js');
+const fallbackWasmBin = resolve(__dirname, '../web/src/worker/wasm/crdt_engine.wasm');
+const wasmJsPath = existsSync(trackedWasmBin) ? trackedWasmJs : fallbackWasmJs;
+const wasmBinPath = existsSync(trackedWasmBin) ? trackedWasmBin : fallbackWasmBin;
 const csvOutPath = resolve(__dirname, 'results.csv');
 
 const { default: createCrdtModule } = await import(wasmJsPath);
@@ -47,6 +51,9 @@ class WasmCrdtWrapper {
     this.scratchCap = 256;
     this.scratchPtr = wasmMod._doc_alloc(this.scratchCap);
     this.statsPtr = wasmMod._doc_alloc(24);
+    if (this.scratchPtr === 0 || this.statsPtr === 0) {
+      throw new Error('WASM scratch allocation failed');
+    }
   }
 
   ensureScratch(size) {
@@ -54,6 +61,9 @@ class WasmCrdtWrapper {
       wasmMod._doc_free(this.scratchPtr);
       this.scratchCap = size;
       this.scratchPtr = wasmMod._doc_alloc(this.scratchCap);
+      if (this.scratchPtr === 0) {
+        throw new Error('WASM scratch reallocation failed');
+      }
     }
   }
 
@@ -387,26 +397,25 @@ function runTraceCYjs() {
   const BASE = 1000;
   const OPS_PER_PEER = 5000;
   const insertLatencies = [];
-  let p1;
-  let p2;
+  const p1 = new Y.Doc();
+  const p2 = new Y.Doc();
+  const yt1 = p1.getText('doc');
+  const yt2 = p2.getText('doc');
+
+  for (let i = 0; i < BASE; i++) {
+    yt1.insert(i, CHARS[i % 26]);
+  }
+  Y.applyUpdate(p2, Y.encodeStateAsUpdate(p1));
+
+  applyRandomOpsYjs(yt1, OPS_PER_PEER, 0xaaaa1111, BASE, insertLatencies);
+  applyRandomOpsYjs(yt2, OPS_PER_PEER, 0xbbbb2222, BASE, insertLatencies);
+
   let elapsedMs = 0;
   let wireBytes = 0;
+  let fullStateBytes = 0;
   let finalLen = 1;
 
   const { heapDelta } = measureMemBytes(() => {
-    p1 = new Y.Doc();
-    p2 = new Y.Doc();
-    const yt1 = p1.getText('doc');
-    const yt2 = p2.getText('doc');
-
-    for (let i = 0; i < BASE; i++) {
-      yt1.insert(i, CHARS[i % 26]);
-    }
-    Y.applyUpdate(p2, Y.encodeStateAsUpdate(p1));
-
-    applyRandomOpsYjs(yt1, OPS_PER_PEER, 0xaaaa1111, BASE, insertLatencies);
-    applyRandomOpsYjs(yt2, OPS_PER_PEER, 0xbbbb2222, BASE, insertLatencies);
-
     const tStart = performance.now();
     const sv1 = Y.encodeStateVector(p1);
     const sv2 = Y.encodeStateVector(p2);
@@ -421,6 +430,7 @@ function runTraceCYjs() {
     if (s1 !== s2) throw new Error(`Yjs Trace C divergence: len ${s1.length} vs ${s2.length}`);
     finalLen = s1.length;
     wireBytes = delta1to2.byteLength + delta2to1.byteLength;
+    fullStateBytes = Y.encodeStateAsUpdate(p1).byteLength;
   });
 
   p1.destroy();
@@ -428,7 +438,7 @@ function runTraceCYjs() {
   insertLatencies.sort((a, b) => a - b);
   return {
     opsPerSec: (OPS_PER_PEER * 2) / (elapsedMs / 1000),
-    structBytesPerChar: wireBytes / Math.max(1, finalLen),
+    structBytesPerChar: fullStateBytes / Math.max(1, finalLen),
     allocBytesPerChar: heapDelta / Math.max(1, finalLen),
     wasmInitialBytes: 0,
     wireBytes,
