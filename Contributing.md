@@ -3,7 +3,7 @@
 Thank you for your interest in contributing to **Zorv**! Whether this is your first open-source pull request or you are a systems engineer diving into CRDT internals, we're glad to have you here.
 If you like this project, please star it. It will help this project to grow and reach ore people.
 
-Zorv is a participating project in **Winter of Code Social (WOCS) 2026**. Please read this guide carefully before claiming an issue or opening a pull request.
+Zorv is a participating project in **Winter of Code Social (WOCS) 2026** as well as **Social Winter of Code 2026** Please read this guide carefully before claiming an issue or opening a pull request.
 
 ---
 
