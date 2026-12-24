@@ -50,6 +50,43 @@ struct TestRunner {
 
 #define CHECK(runner, cond) (runner).check((cond), #cond, __LINE__)
 
+void test_partial_insert_ranges(TestRunner& tr) {
+    YataDoc doc(99);
+    Operation prefix;
+    prefix.id = ItemId{1, 0};
+    prefix.text = "abc";
+    Operation suffix;
+    suffix.id = ItemId{1, 4};
+    suffix.left_origin = ItemId{1, 3};
+    suffix.text = "efg";
+    Operation middle;
+    middle.id = ItemId{1, 3};
+    middle.left_origin = ItemId{1, 2};
+    middle.text = "d";
+    CHECK(tr, doc.integrate(prefix));
+    CHECK(tr, !doc.integrate(suffix));
+    CHECK(tr, doc.integrate(middle));
+    CHECK(tr, doc.get_text() == "abcdefg");
+
+    YataDoc partial(100);
+    Operation first;
+    first.id = ItemId{2, 0};
+    first.text = "abc";
+    Operation tail;
+    tail.id = ItemId{2, 4};
+    tail.text = "efg";
+    CHECK(tr, partial.integrate(first));
+    CHECK(tr, partial.integrate(tail));
+    Operation full;
+    full.id = ItemId{2, 0};
+    full.text = "abcdefg";
+    CHECK(tr, partial.integrate(full));
+    CHECK(tr, partial.get_text() == "abcdefg");
+    CHECK(tr, partial.get_stats().active_chars == 7);
+    CHECK(tr, !partial.integrate(full));
+    CHECK(tr, partial.get_stats().active_chars == 7);
+}
+
 void test_concurrent_insert_at_index_0(TestRunner& tr) {
     std::vector<Operation> ops;
     for (uint64_t cid = 1; cid <= 5; ++cid) {
@@ -373,9 +410,9 @@ void test_evil_inputs_and_idempotency(TestRunner& tr) {
     YataDoc overlap_doc(7);
     CHECK(tr, overlap_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 0}, std::nullopt, std::nullopt, "abc", 0}));
     CHECK(tr, overlap_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 4}, ItemId{1, 2}, std::nullopt, "efg", 0}));
-    CHECK(tr, !overlap_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 2}, std::nullopt, std::nullopt, "cdef", 0}));
-    CHECK(tr, overlap_doc.get_text() == "abcefg");
-    CHECK(tr, overlap_doc.get_stats().active_chars == 6);
+    CHECK(tr, overlap_doc.integrate(Operation{Operation::Kind::Insert, ItemId{1, 2}, std::nullopt, std::nullopt, "cdef", 0}));
+    CHECK(tr, overlap_doc.get_text() == "abcdefg");
+    CHECK(tr, overlap_doc.get_stats().active_chars == 7);
 
     YataDoc ovf_doc(8);
     ovf_doc.local_insert(0, "x");
@@ -744,6 +781,7 @@ int main() {
     auto start = std::chrono::steady_clock::now();
     TestRunner tr;
 
+    tr.run("partial_insert_ranges", [&] { test_partial_insert_ranges(tr); });
     tr.run("concurrent_insert_at_index_0", [&] { test_concurrent_insert_at_index_0(tr); });
     tr.run("rle_split_and_tombstone", [&] { test_rle_split_and_tombstone(tr); });
     tr.run("binary_codec_roundtrip", [&] { test_binary_codec_roundtrip(tr); });

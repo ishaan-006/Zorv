@@ -566,39 +566,46 @@ bool YataDoc::integrate_insert(
     uint32_t start_clock = op.id.clock;
     uint32_t total_len = static_cast<uint32_t>(op.text.size());
     uint32_t end_clock = start_clock + total_len;
-    uint32_t offset = 0;
-
-    while (offset < total_len) {
-        ItemId probe{op.id.client_id, start_clock + offset};
-        auto [existing_blk, existing_off] = find_block_at(probe);
-        if (existing_blk == nullptr) {
-            break;
+    std::vector<std::pair<uint32_t, uint32_t>> missing_ranges;
+    uint32_t clock = start_clock;
+    bool overlaps = false;
+    while (clock < end_clock) {
+        auto [block, offset] = find_block_at(ItemId{op.id.client_id, clock});
+        if (block != nullptr) {
+            overlaps = true;
+            clock += std::min(end_clock - clock, static_cast<uint32_t>(block->text.size() - offset));
+            continue;
         }
-        size_t avail = existing_blk->text.size() - existing_off;
-        size_t rem = total_len - offset;
-        offset += static_cast<uint32_t>(std::min(avail, rem));
+        uint32_t gap_end = end_clock;
+        auto client_it = client_blocks_.find(op.id.client_id);
+        if (client_it != client_blocks_.end()) {
+            auto next = client_it->second.lower_bound(clock);
+            if (next != client_it->second.end()) {
+                gap_end = std::min(gap_end, next->first);
+            }
+        }
+        missing_ranges.emplace_back(clock, gap_end);
+        clock = gap_end;
     }
 
-    if (offset >= total_len) {
-        return false;
+    if (overlaps) {
+        bool integrated = false;
+        for (const auto& [gap_start, gap_end] : missing_ranges) {
+            Operation part = op;
+            part.id.clock = gap_start;
+            part.text = op.text.substr(gap_start - start_clock, gap_end - gap_start);
+            if (gap_start > start_clock) {
+                part.left_origin = ItemId{op.id.client_id, gap_start - 1};
+            }
+            if (gap_end < end_clock) {
+                part.right_origin = ItemId{op.id.client_id, gap_end};
+            }
+            integrated = integrate_insert(part, newly_added) || integrated;
+        }
+        return integrated;
     }
 
     Operation effective = op;
-    if (offset > 0) {
-        effective.id.clock = start_clock + offset;
-        effective.left_origin = ItemId{op.id.client_id, effective.id.clock - 1};
-        effective.text = op.text.substr(offset);
-    }
-
-    {
-        auto client_it = client_blocks_.find(effective.id.client_id);
-        if (client_it != client_blocks_.end()) {
-            auto overlap_it = client_it->second.lower_bound(effective.id.clock);
-            if (overlap_it != client_it->second.end() && overlap_it->first < end_clock) {
-                return false;
-            }
-        }
-    }
 
     if (effective.left_origin.has_value() && !has_id(*effective.left_origin)) {
         queue_pending(*effective.left_origin, std::move(effective));
