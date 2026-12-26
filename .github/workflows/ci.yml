@@ -49,11 +49,33 @@ jobs:
           test -s web/src/worker/wasm/crdt_engine.wasm
           ls -lh web/src/worker/wasm/crdt_engine.wasm
 
+      - name: Upload built WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crdt-wasm
+          path: |
+            packages/core/src/wasm/crdt_engine.js
+            packages/core/src/wasm/crdt_engine.wasm
+          retention-days: 7
+
   web-and-signaling:
     name: Web & Signaling Typecheck & Build
     runs-on: ubuntu-latest
+    needs: wasm
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download built WASM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: crdt-wasm
+          path: packages/core/src/wasm
+
+      - name: Sync WASM artifact to web worker path
+        run: |
+          mkdir -p web/src/worker/wasm
+          cp packages/core/src/wasm/crdt_engine.js web/src/worker/wasm/crdt_engine.js
+          cp packages/core/src/wasm/crdt_engine.wasm web/src/worker/wasm/crdt_engine.wasm
 
       - uses: actions/setup-node@v4
         with:
@@ -100,8 +122,21 @@ jobs:
   e2e:
     name: Playwright Browser E2E
     runs-on: ubuntu-latest
+    needs: wasm
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download built WASM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: crdt-wasm
+          path: packages/core/src/wasm
+
+      - name: Sync WASM artifact to web worker path
+        run: |
+          mkdir -p web/src/worker/wasm
+          cp packages/core/src/wasm/crdt_engine.js web/src/worker/wasm/crdt_engine.js
+          cp packages/core/src/wasm/crdt_engine.wasm web/src/worker/wasm/crdt_engine.wasm
 
       - uses: actions/setup-node@v4
         with:
@@ -154,4 +189,4 @@ jobs:
 
       - name: Run Go cgo convergence test
         working-directory: bindings/go
-        run: go test -v ./...
+        run: go test -race -v ./...
