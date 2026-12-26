@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "bench": "node run_bench.mjs"
+    "bench": "node --expose-gc run_bench.mjs"
   },
   "dependencies": {
     "yjs": "^13.6.24"
