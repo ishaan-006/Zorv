@@ -871,6 +871,134 @@ void test_fuzz_undo_and_list_convergence(TestRunner& tr) {
     CHECK(tr, restored_undo.can_redo() == undos[0]->can_redo());
 }
 
+void test_undo_redo_binary_merge_fuzz(TestRunner& tr) {
+    constexpr size_t kPeers = 4;
+    constexpr size_t kSteps = 400;
+    const uint64_t seeds[] = {
+        0x5A07F00DULL, 0xC0FFEE11ULL, 0xBADC0DE5ULL, 0xFEEDFACEULL,
+        0x12345678ULL, 0x9E3779B9ULL, 0xA5A5A5A5ULL, 0x0BADF00DULL,
+    };
+
+    size_t total_undos = 0;
+    size_t total_redos = 0;
+    size_t total_binary_merges = 0;
+
+    for (uint64_t seed : seeds) {
+        std::mt19937_64 rng(seed);
+        std::vector<std::unique_ptr<YataDoc>> docs;
+        std::vector<std::unique_ptr<crdt::UndoManager>> undos;
+        for (size_t i = 0; i < kPeers; ++i) {
+            docs.push_back(std::make_unique<YataDoc>(static_cast<uint64_t>(i + 1)));
+            undos.push_back(std::make_unique<crdt::UndoManager>(*docs.back()));
+        }
+
+        struct PendingDelta {
+            size_t target;
+            std::vector<uint8_t> bytes;
+        };
+        std::vector<PendingDelta> in_flight;
+
+        auto queue_binary_merge = [&](size_t source, size_t target) {
+            auto wire_sv = crdt::codec::encode_state_vector(docs[target]->get_state_vector());
+            auto remote_sv = crdt::codec::decode_state_vector(wire_sv);
+            CHECK(tr, remote_sv.has_value());
+            if (!remote_sv.has_value()) {
+                return;
+            }
+            in_flight.push_back(PendingDelta{target, crdt::codec::encode_delta(*docs[source], *remote_sv)});
+        };
+
+        auto deliver_some = [&] {
+            std::shuffle(in_flight.begin(), in_flight.end(), rng);
+            size_t deliver = in_flight.empty() ? 0 : static_cast<size_t>(rng() % (in_flight.size() + 1));
+            for (size_t i = 0; i < deliver; ++i) {
+                CHECK(tr, crdt::codec::apply_delta(*docs[in_flight[i].target], in_flight[i].bytes));
+                ++total_binary_merges;
+                if ((rng() % 4) == 0) {
+                    CHECK(tr, crdt::codec::apply_delta(*docs[in_flight[i].target], in_flight[i].bytes));
+                }
+            }
+            in_flight.erase(in_flight.begin(), in_flight.begin() + static_cast<std::ptrdiff_t>(deliver));
+        };
+
+        for (size_t step = 0; step < kSteps; ++step) {
+            size_t peer = static_cast<size_t>(rng() % kPeers);
+            size_t action = static_cast<size_t>(rng() % 100);
+            size_t active = docs[peer]->get_stats().active_chars;
+
+            if (action < 45 || active == 0) {
+                size_t index = active == 0 ? 0 : static_cast<size_t>(rng() % (active + 1));
+                size_t len = 1 + static_cast<size_t>(rng() % 4);
+                std::string text;
+                for (size_t i = 0; i < len; ++i) {
+                    text.push_back(static_cast<char>('a' + static_cast<int>(rng() % 26)));
+                }
+                undos[peer]->local_insert(index, text);
+            } else if (action < 65) {
+                size_t index = static_cast<size_t>(rng() % active);
+                size_t len = 1 + static_cast<size_t>(rng() % std::min<size_t>(active - index, 4));
+                undos[peer]->local_delete(index, len);
+            } else if (action < 85 && undos[peer]->can_undo()) {
+                if (!undos[peer]->undo().empty()) {
+                    ++total_undos;
+                }
+            } else if (undos[peer]->can_redo()) {
+                if (!undos[peer]->redo().empty()) {
+                    ++total_redos;
+                }
+            }
+
+            if ((step % 7) == 0) {
+                size_t source = static_cast<size_t>(rng() % kPeers);
+                size_t target = static_cast<size_t>(rng() % kPeers);
+                if (source != target) {
+                    queue_binary_merge(source, target);
+                }
+            }
+            if ((step % 11) == 0) {
+                deliver_some();
+            }
+        }
+
+        for (const auto& pending : in_flight) {
+            CHECK(tr, crdt::codec::apply_delta(*docs[pending.target], pending.bytes));
+            ++total_binary_merges;
+        }
+
+        for (int round = 0; round < 4; ++round) {
+            for (size_t source = 0; source < kPeers; ++source) {
+                for (size_t target = 0; target < kPeers; ++target) {
+                    if (source == target) {
+                        continue;
+                    }
+                    auto delta = crdt::codec::encode_delta(*docs[source], docs[target]->get_state_vector());
+                    CHECK(tr, crdt::codec::apply_delta(*docs[target], delta));
+                    ++total_binary_merges;
+                }
+            }
+        }
+
+        const std::string reference = docs[0]->get_text();
+        for (size_t peer = 1; peer < kPeers; ++peer) {
+            CHECK(tr, docs[peer]->get_text() == reference);
+            CHECK(tr, docs[peer]->get_state_vector() == docs[0]->get_state_vector());
+            CHECK(tr, docs[peer]->get_stats().active_chars == docs[0]->get_stats().active_chars);
+            CHECK(tr, docs[peer]->get_stats().pending_ops == 0);
+        }
+        CHECK(tr, docs[0]->get_stats().pending_ops == 0);
+
+        YataDoc restored(99);
+        CHECK(tr, crdt::codec::apply_delta(restored, crdt::codec::encode_delta(*docs[0], StateVector{})));
+        CHECK(tr, restored.get_text() == reference);
+        CHECK(tr, restored.get_state_vector() == docs[0]->get_state_vector());
+        CHECK(tr, restored.get_stats().pending_ops == 0);
+    }
+
+    CHECK(tr, total_undos > 0);
+    CHECK(tr, total_redos > 0);
+    CHECK(tr, total_binary_merges > 0);
+}
+
 void test_zorv_list_50k_stress(TestRunner& tr) {
     auto t0 = std::chrono::steady_clock::now();
     crdt::ZorvList list(1);
@@ -912,6 +1040,7 @@ int main() {
     tr.run("mark_concurrent_convergence", [&] { test_mark_concurrent_convergence(tr); });
     tr.run("compact_snapshot_pruning", [&] { test_compact_snapshot_pruning(tr); });
     tr.run("fuzz_undo_and_list_convergence", [&] { test_fuzz_undo_and_list_convergence(tr); });
+    tr.run("undo_redo_binary_merge_fuzz", [&] { test_undo_redo_binary_merge_fuzz(tr); });
     tr.run("zorv_list_50k_stress", [&] { test_zorv_list_50k_stress(tr); });
 
     auto end = std::chrono::steady_clock::now();
