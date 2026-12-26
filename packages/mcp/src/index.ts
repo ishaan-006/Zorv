@@ -60,6 +60,17 @@ const TOOLS = [
       required: ['roomId'],
     },
   },
+  {
+    name: 'zorv_close_buffer',
+    description: 'Close an open CRDT buffer and release its WASM memory',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roomId: { type: 'string', description: 'Unique buffer / room identifier' },
+      },
+      required: ['roomId'],
+    },
+  },
 ];
 
 function send(msg: Record<string, unknown>): void {
@@ -88,15 +99,36 @@ function requireBuffer(roomId: string): ZorvDoc {
   return doc;
 }
 
+const MAX_UINT32 = 0xffffffff;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function requireRoomId(args: Record<string, unknown>): string {
+  if (typeof args.roomId !== 'string' || args.roomId.length === 0) {
+    throw new Error('roomId must be a non-empty string');
+  }
+  return args.roomId;
+}
+
+function requireUint32Int(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_UINT32) {
+    throw new Error(`${field} must be an integer between 0 and ${MAX_UINT32}`);
+  }
+  return value;
+}
+
 async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (name === 'zorv_open_buffer') {
-    const roomId = String(args.roomId ?? '');
-    if (!roomId) {
-      throw new Error('roomId is required');
-    }
+    const roomId = requireRoomId(args);
     let doc = buffers.get(roomId);
     if (!doc) {
       doc = await ZorvDoc.create();
+      if (args.initialText !== undefined && typeof args.initialText !== 'string') {
+        doc.destroy();
+        throw new Error('initialText must be a string');
+      }
       if (typeof args.initialText === 'string' && args.initialText.length > 0) {
         doc.insert(0, args.initialText);
       }
@@ -108,21 +140,21 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
   }
 
   if (name === 'zorv_read_buffer') {
-    const doc = requireBuffer(String(args.roomId ?? ''));
+    const doc = requireBuffer(requireRoomId(args));
     return {
       content: [{ type: 'text', text: doc.getText() }],
     };
   }
 
   if (name === 'zorv_apply_patch') {
-    const roomId = String(args.roomId ?? '');
+    const roomId = requireRoomId(args);
     const doc = requireBuffer(roomId);
-    const index = Number(args.index ?? 0);
-    const deleteLen = Number(args.deleteLen ?? 0);
-    const insertText = String(args.insertText ?? '');
-    if (!Number.isFinite(index) || index < 0 || !Number.isFinite(deleteLen) || deleteLen < 0) {
-      throw new Error('index and deleteLen must be non-negative numbers');
+    const index = requireUint32Int(args.index, 'index');
+    const deleteLen = requireUint32Int(args.deleteLen, 'deleteLen');
+    if (typeof args.insertText !== 'string') {
+      throw new Error('insertText must be a string');
     }
+    const insertText = args.insertText;
     if (deleteLen > 0) {
       doc.delete(index, deleteLen);
     }
@@ -135,9 +167,22 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
   }
 
   if (name === 'zorv_get_stats') {
-    const doc = requireBuffer(String(args.roomId ?? ''));
+    const doc = requireBuffer(requireRoomId(args));
     return {
       content: [{ type: 'text', text: JSON.stringify(doc.getStats()) }],
+    };
+  }
+
+  if (name === 'zorv_close_buffer') {
+    const roomId = requireRoomId(args);
+    const doc = buffers.get(roomId);
+    if (!doc) {
+      throw new Error(`Buffer not open for roomId: ${roomId}`);
+    }
+    doc.destroy();
+    buffers.delete(roomId);
+    return {
+      content: [{ type: 'text', text: `closed:${roomId}` }],
     };
   }
 
@@ -152,13 +197,19 @@ async function handleLine(line: string): Promise<void> {
   if (!trimmed) {
     return;
   }
-  let req: JsonRpcRequest;
+  let parsed: unknown;
   try {
-    req = JSON.parse(trimmed) as JsonRpcRequest;
+    parsed = JSON.parse(trimmed);
   } catch {
     sendError(null, -32700, 'Parse error');
     return;
   }
+  if (!isPlainObject(parsed) || typeof parsed.method !== 'string') {
+    const id = isPlainObject(parsed) ? (parsed.id as string | number | null | undefined) : null;
+    sendError(id ?? null, -32600, 'Invalid Request');
+    return;
+  }
+  const req = parsed as unknown as JsonRpcRequest;
 
   try {
     if (req.method === 'initialize') {
@@ -185,11 +236,18 @@ async function handleLine(line: string): Promise<void> {
     }
 
     if (req.method === 'tools/call') {
-      const params = req.params ?? {};
-      const name = String(params.name ?? '');
-      const args = (params.arguments ?? {}) as Record<string, unknown>;
+      const params = isPlainObject(req.params) ? req.params : {};
+      if (typeof params.name !== 'string' || !params.name) {
+        sendError(req.id, -32602, 'Invalid params: name must be a non-empty string');
+        return;
+      }
+      const args = params.arguments === undefined ? {} : params.arguments;
+      if (!isPlainObject(args)) {
+        sendError(req.id, -32602, 'Invalid params: arguments must be an object');
+        return;
+      }
       try {
-        const result = await callTool(name, args);
+        const result = await callTool(params.name, args);
         sendResult(req.id, result);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -208,6 +266,12 @@ async function handleLine(line: string): Promise<void> {
   }
 }
 
+process.stdout.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code === 'EPIPE') {
+    process.exit(0);
+  }
+});
+
 rl.on('line', (line) => {
   requestQueue = requestQueue.then(() => handleLine(line));
 });
@@ -218,6 +282,11 @@ rl.on('close', () => {
       doc.destroy();
     }
     buffers.clear();
-    process.exit(0);
+    if (process.stdout.writableLength > 0) {
+      process.stdout.once('finish', () => process.exit(0));
+      process.stdout.end();
+    } else {
+      process.exit(0);
+    }
   });
 });
