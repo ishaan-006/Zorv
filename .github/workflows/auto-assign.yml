@@ -9,12 +9,7 @@ permissions:
 
 jobs:
   assign:
-    if: >
-      !github.event.issue.pull_request &&
-      (contains(github.event.comment.body, '/assign') ||
-       contains(github.event.comment.body, 'assign me') ||
-       contains(github.event.comment.body, 'Assign me') ||
-       contains(github.event.comment.body, 'ASSIGN ME'))
+    if: "!github.event.issue.pull_request && contains(github.event.comment.body, 'assign')"
     runs-on: ubuntu-latest
     steps:
       - name: Assign commenter to issue
