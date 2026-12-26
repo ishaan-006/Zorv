@@ -49,7 +49,24 @@ uint32_t marks_decode(uint32_t handle, const uint8_t* data, size_t len);
 const uint8_t* marks_get_out_ptr(uint32_t handle);
 */
 import "C"
-import "unsafe"
+import (
+	"math"
+	"unsafe"
+)
+
+func safeGoBytes(ptr *C.uint8_t, n C.size_t) []byte {
+	if ptr == nil || n == 0 || uint64(n) > math.MaxInt32 {
+		return nil
+	}
+	return C.GoBytes(unsafe.Pointer(ptr), C.int(n))
+}
+
+func safeGoString(ptr *C.char, n C.size_t) string {
+	if ptr == nil || n == 0 || uint64(n) > math.MaxInt32 {
+		return ""
+	}
+	return C.GoStringN(ptr, C.int(n))
+}
 
 type Doc struct {
 	handle C.uint32_t
@@ -70,16 +87,15 @@ func (d *Doc) readOut(n C.size_t) []byte {
 	if n == 0 {
 		return nil
 	}
-	ptr := C.doc_get_out_ptr(d.handle)
-	if ptr == nil {
-		return nil
-	}
-	return C.GoBytes(unsafe.Pointer(ptr), C.int(n))
+	return safeGoBytes(C.doc_get_out_ptr(d.handle), n)
 }
 
 func (d *Doc) Insert(index int, text string) []byte {
 	if len(text) == 0 {
 		return nil
+	}
+	if index < 0 {
+		index = 0
 	}
 	cstr := C.CString(text)
 	defer C.free(unsafe.Pointer(cstr))
@@ -88,7 +104,7 @@ func (d *Doc) Insert(index int, text string) []byte {
 }
 
 func (d *Doc) Delete(index int, length int) []byte {
-	if length <= 0 {
+	if index < 0 || length <= 0 {
 		return nil
 	}
 	n := C.doc_local_delete(d.handle, C.size_t(index), C.size_t(length))
@@ -100,11 +116,7 @@ func (d *Doc) Text() string {
 	if n == 0 {
 		return ""
 	}
-	ptr := C.doc_get_text_ptr(d.handle)
-	if ptr == nil {
-		return ""
-	}
-	return C.GoStringN(ptr, C.int(n))
+	return safeGoString(C.doc_get_text_ptr(d.handle), n)
 }
 
 func (d *Doc) StateVector() []byte {
@@ -171,7 +183,7 @@ func (m *ZorvMap) Get(key string) (string, bool) {
 		return "", true
 	}
 	ptr := C.map_get_out_ptr(m.handle)
-	return C.GoStringN((*C.char)(unsafe.Pointer(ptr)), C.int(n)), true
+	return safeGoString((*C.char)(unsafe.Pointer(ptr)), n), true
 }
 
 func (m *ZorvMap) Delete(key string) {
@@ -185,7 +197,7 @@ func (m *ZorvMap) EncodeDelta() []byte {
 	if n == 0 {
 		return nil
 	}
-	return C.GoBytes(unsafe.Pointer(C.map_get_out_ptr(m.handle)), C.int(n))
+	return safeGoBytes(C.map_get_out_ptr(m.handle), n)
 }
 
 func (m *ZorvMap) ApplyDelta(delta []byte) bool {
@@ -211,12 +223,18 @@ func (l *ZorvList) Close() {
 }
 
 func (l *ZorvList) Insert(index int, value string) {
+	if index < 0 {
+		index = 0
+	}
 	cv := C.CString(value)
 	defer C.free(unsafe.Pointer(cv))
 	C.list_insert(l.handle, C.size_t(index), cv, C.size_t(len(value)))
 }
 
 func (l *ZorvList) Delete(index int) bool {
+	if index < 0 {
+		return false
+	}
 	return C.list_delete(l.handle, C.size_t(index)) != 0
 }
 
@@ -232,7 +250,7 @@ func (l *ZorvList) Get(index int) (string, bool) {
 	if n == 0 {
 		return "", true
 	}
-	return C.GoStringN((*C.char)(unsafe.Pointer(C.list_get_out_ptr(l.handle))), C.int(n)), true
+	return safeGoString((*C.char)(unsafe.Pointer(C.list_get_out_ptr(l.handle))), n), true
 }
 
 func (l *ZorvList) EncodeDelta() []byte {
@@ -240,7 +258,7 @@ func (l *ZorvList) EncodeDelta() []byte {
 	if n == 0 {
 		return nil
 	}
-	return C.GoBytes(unsafe.Pointer(C.list_get_out_ptr(l.handle)), C.int(n))
+	return safeGoBytes(C.list_get_out_ptr(l.handle), n)
 }
 
 func (l *ZorvList) ApplyDelta(delta []byte) bool {
@@ -283,7 +301,7 @@ func (ms *MarkSet) Encode() []byte {
 	if n == 0 {
 		return nil
 	}
-	return C.GoBytes(unsafe.Pointer(C.marks_get_out_ptr(ms.handle)), C.int(n))
+	return safeGoBytes(C.marks_get_out_ptr(ms.handle), n)
 }
 
 func (ms *MarkSet) Decode(data []byte) bool {

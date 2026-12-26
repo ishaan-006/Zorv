@@ -138,6 +138,7 @@ def _get_lib() -> ZorvLib:
 
 class ZorvDoc:
     def __init__(self, client_id: int = 1) -> None:
+        self._handle = 0
         self._lib = _get_lib()._lib
         self._handle = self._lib.doc_create(client_id)
         if self._handle == 0:
@@ -216,8 +217,9 @@ class ZorvDoc:
         return self._read_out(n)
 
     def close(self) -> None:
-        if self._handle != 0:
-            self._lib.doc_destroy(self._handle)
+        handle = getattr(self, "_handle", 0)
+        if handle != 0:
+            self._lib.doc_destroy(handle)
             self._handle = 0
 
     def __del__(self) -> None:
@@ -226,8 +228,11 @@ class ZorvDoc:
 
 class ZorvMap:
     def __init__(self, client_id: int = 1) -> None:
+        self._handle = 0
         self._lib = _get_lib()._lib
         self._handle = self._lib.map_create(client_id)
+        if self._handle == 0:
+            raise RuntimeError("Failed to create ZorvMap")
 
     def set(self, key: str, value: str) -> None:
         kb, vb = key.encode("utf-8"), value.encode("utf-8")
@@ -245,6 +250,8 @@ class ZorvMap:
         if n == 0:
             return ""
         ptr = self._lib.map_get_out_ptr(self._handle)
+        if not ptr:
+            return ""
         return ctypes.string_at(ptr, n).decode("utf-8")
 
     def delete(self, key: str) -> None:
@@ -255,7 +262,10 @@ class ZorvMap:
         n = self._lib.map_encode_delta(self._handle)
         if n == 0:
             return b""
-        return ctypes.string_at(self._lib.map_get_out_ptr(self._handle), n)
+        ptr = self._lib.map_get_out_ptr(self._handle)
+        if not ptr:
+            return b""
+        return ctypes.string_at(ptr, n)
 
     def apply_delta(self, delta: bytes) -> bool:
         if not delta:
@@ -264,8 +274,9 @@ class ZorvMap:
         return self._lib.map_apply_delta(self._handle, ctypes.cast(buf, ctypes.c_void_p), len(delta)) != 0
 
     def close(self) -> None:
-        if self._handle != 0:
-            self._lib.map_destroy(self._handle)
+        handle = getattr(self, "_handle", 0)
+        if handle != 0:
+            self._lib.map_destroy(handle)
             self._handle = 0
 
     def __del__(self) -> None:
@@ -274,14 +285,21 @@ class ZorvMap:
 
 class ZorvList:
     def __init__(self, client_id: int = 1) -> None:
+        self._handle = 0
         self._lib = _get_lib()._lib
         self._handle = self._lib.list_create(client_id)
+        if self._handle == 0:
+            raise RuntimeError("Failed to create ZorvList")
 
     def insert(self, index: int, value: str) -> None:
+        if index < 0:
+            raise ValueError("index must be non-negative")
         vb = value.encode("utf-8")
         self._lib.list_insert(self._handle, index, vb, len(vb))
 
     def delete(self, index: int) -> bool:
+        if index < 0:
+            return False
         return self._lib.list_delete(self._handle, index) != 0
 
     def size(self) -> int:
@@ -293,13 +311,19 @@ class ZorvList:
         n = self._lib.list_get(self._handle, index)
         if n == 0:
             return ""
-        return ctypes.string_at(self._lib.list_get_out_ptr(self._handle), n).decode("utf-8")
+        ptr = self._lib.list_get_out_ptr(self._handle)
+        if not ptr:
+            return ""
+        return ctypes.string_at(ptr, n).decode("utf-8")
 
     def encode_delta(self) -> bytes:
         n = self._lib.list_encode_delta(self._handle)
         if n == 0:
             return b""
-        return ctypes.string_at(self._lib.list_get_out_ptr(self._handle), n)
+        ptr = self._lib.list_get_out_ptr(self._handle)
+        if not ptr:
+            return b""
+        return ctypes.string_at(ptr, n)
 
     def apply_delta(self, delta: bytes) -> bool:
         if not delta:
@@ -308,8 +332,9 @@ class ZorvList:
         return self._lib.list_apply_delta(self._handle, ctypes.cast(buf, ctypes.c_void_p), len(delta)) != 0
 
     def close(self) -> None:
-        if self._handle != 0:
-            self._lib.list_destroy(self._handle)
+        handle = getattr(self, "_handle", 0)
+        if handle != 0:
+            self._lib.list_destroy(handle)
             self._handle = 0
 
     def __del__(self) -> None:
@@ -318,8 +343,11 @@ class ZorvList:
 
 class MarkSet:
     def __init__(self, client_id: int = 1) -> None:
+        self._handle = 0
         self._lib = _get_lib()._lib
         self._handle = self._lib.marks_create(client_id)
+        if self._handle == 0:
+            raise RuntimeError("Failed to create MarkSet")
 
     def add_mark(self, start_cid: int, start_clk: int, end_cid: int, end_clk: int, attr: str, value: str) -> None:
         ab, vb = attr.encode("utf-8"), value.encode("utf-8")
@@ -330,23 +358,32 @@ class MarkSet:
         self._lib.marks_remove_mark(self._handle, start_cid, start_clk, end_cid, end_clk, ab, len(ab))
 
     def get_marks_at(self, doc: ZorvDoc, index: int) -> list[dict[str, object]]:
+        if index < 0:
+            return []
         n = self._lib.marks_get_marks_at(self._handle, doc._handle, index)
         if n == 0:
             return []
-        buf = ctypes.string_at(self._lib.marks_get_out_ptr(self._handle), n)
+        ptr = self._lib.marks_get_out_ptr(self._handle)
+        if not ptr:
+            return []
+        buf = ctypes.string_at(ptr, n)
         pos = 0
 
         def read_varint() -> int:
             nonlocal pos
             res, shift = 0, 0
-            while pos < len(buf):
+            for i in range(10):
+                if pos >= len(buf):
+                    raise ValueError("Truncated varint")
                 b = buf[pos]
                 pos += 1
+                if i == 9 and (b & 0xFE) != 0:
+                    raise ValueError("Varint overflow")
                 res |= (b & 0x7F) << shift
                 if (b & 0x80) == 0:
                     return res
                 shift += 7
-            raise ValueError("Truncated varint")
+            raise ValueError("Varint exceeds max length")
 
         count = read_varint()
         out = []
@@ -354,9 +391,13 @@ class MarkSet:
             s_idx = read_varint()
             e_idx = read_varint()
             a_len = read_varint()
+            if a_len > len(buf) - pos:
+                raise ValueError("Truncated mark attr")
             attr = buf[pos : pos + a_len].decode("utf-8")
             pos += a_len
             v_len = read_varint()
+            if v_len > len(buf) - pos:
+                raise ValueError("Truncated mark value")
             val = buf[pos : pos + v_len].decode("utf-8")
             pos += v_len
             out.append({"start": s_idx, "end": e_idx, "attr": attr, "value": val})
@@ -366,7 +407,10 @@ class MarkSet:
         n = self._lib.marks_encode(self._handle)
         if n == 0:
             return b""
-        return ctypes.string_at(self._lib.marks_get_out_ptr(self._handle), n)
+        ptr = self._lib.marks_get_out_ptr(self._handle)
+        if not ptr:
+            return b""
+        return ctypes.string_at(ptr, n)
 
     def decode(self, data: bytes) -> bool:
         if not data:
@@ -375,8 +419,9 @@ class MarkSet:
         return self._lib.marks_decode(self._handle, ctypes.cast(buf, ctypes.c_void_p), len(data)) != 0
 
     def close(self) -> None:
-        if self._handle != 0:
-            self._lib.marks_destroy(self._handle)
+        handle = getattr(self, "_handle", 0)
+        if handle != 0:
+            self._lib.marks_destroy(handle)
             self._handle = 0
 
     def __del__(self) -> None:
