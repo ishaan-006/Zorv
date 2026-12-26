@@ -88,11 +88,14 @@ public:
     }
 
     std::vector<ResolvedMark> resolve(const YataDoc& doc) const {
-        std::vector<ResolvedMark> out;
+        struct Paint {
+            size_t start_index;
+            size_t end_index;
+            const MarkOp* op;
+        };
+        std::vector<Paint> paints;
         for (const auto& [key, op] : marks_) {
-            if (!op.active) {
-                continue;
-            }
+            (void)key;
             auto s = doc.index_of_item(op.start);
             auto e = doc.index_of_item(op.end);
             if (!s.has_value() || !e.has_value()) {
@@ -102,7 +105,54 @@ public:
             if (*s >= end_pos) {
                 continue;
             }
-            out.push_back(ResolvedMark{*s, end_pos, op.attr, op.value});
+            paints.push_back(Paint{*s, end_pos, &op});
+        }
+        std::sort(paints.begin(), paints.end(), [](const Paint& a, const Paint& b) {
+            if (a.op->timestamp != b.op->timestamp) {
+                return a.op->timestamp < b.op->timestamp;
+            }
+            return a.op->id < b.op->id;
+        });
+
+        std::map<std::string, std::vector<ResolvedMark>> by_attr;
+        for (const Paint& paint : paints) {
+            std::vector<ResolvedMark>& spans = by_attr[paint.op->attr];
+            std::vector<ResolvedMark> kept;
+            for (const ResolvedMark& span : spans) {
+                if (span.end_index <= paint.start_index || span.start_index >= paint.end_index) {
+                    kept.push_back(span);
+                    continue;
+                }
+                if (span.start_index < paint.start_index) {
+                    kept.push_back(ResolvedMark{span.start_index, paint.start_index, span.attr, span.value});
+                }
+                if (span.end_index > paint.end_index) {
+                    kept.push_back(ResolvedMark{paint.end_index, span.end_index, span.attr, span.value});
+                }
+            }
+            spans = std::move(kept);
+            if (!paint.op->active) {
+                continue;
+            }
+            ResolvedMark next{paint.start_index, paint.end_index, paint.op->attr, paint.op->value};
+            std::vector<ResolvedMark> merged;
+            for (const ResolvedMark& span : spans) {
+                if (span.value == next.value && span.end_index == next.start_index) {
+                    next.start_index = span.start_index;
+                } else if (span.value == next.value && span.start_index == next.end_index) {
+                    next.end_index = span.end_index;
+                } else {
+                    merged.push_back(span);
+                }
+            }
+            merged.push_back(next);
+            spans = std::move(merged);
+        }
+
+        std::vector<ResolvedMark> out;
+        for (auto& [attr, spans] : by_attr) {
+            (void)attr;
+            out.insert(out.end(), spans.begin(), spans.end());
         }
         std::sort(out.begin(), out.end(), [](const ResolvedMark& a, const ResolvedMark& b) {
             if (a.start_index != b.start_index) {
@@ -111,7 +161,10 @@ public:
             if (a.end_index != b.end_index) {
                 return a.end_index < b.end_index;
             }
-            return a.attr < b.attr;
+            if (a.attr != b.attr) {
+                return a.attr < b.attr;
+            }
+            return a.value < b.value;
         });
         return out;
     }

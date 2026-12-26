@@ -602,6 +602,123 @@ void test_rich_text_marks(TestRunner& tr) {
     CHECK(tr, mt2.all_ops()[0].value == "B");
 }
 
+void test_mark_range_splitting(TestRunner& tr) {
+    using crdt::ResolvedMark;
+
+    YataDoc doc(1);
+    doc.local_insert(0, "abcdefgh");
+    crdt::MarkSet marks(1);
+    marks.add_mark(ItemId{1, 1}, ItemId{1, 5}, "bold", "true");
+    marks.add_mark(ItemId{1, 3}, ItemId{1, 7}, "italic", "true");
+    marks.add_mark(ItemId{1, 2}, ItemId{1, 4}, "link", "https://a.test");
+    marks.add_mark(ItemId{1, 4}, ItemId{1, 6}, "link", "https://b.test");
+    std::vector<ResolvedMark> overlapping{
+        ResolvedMark{1, 6, "bold", "true"},
+        ResolvedMark{2, 4, "link", "https://a.test"},
+        ResolvedMark{3, 8, "italic", "true"},
+        ResolvedMark{4, 7, "link", "https://b.test"},
+    };
+    CHECK(tr, marks.resolve(doc) == overlapping);
+
+    crdt::MarkSet split(1);
+    split.add_mark(ItemId{1, 0}, ItemId{1, 7}, "bold", "true");
+    split.remove_mark(ItemId{1, 3}, ItemId{1, 4}, "bold");
+    std::vector<ResolvedMark> split_expected{
+        ResolvedMark{0, 3, "bold", "true"},
+        ResolvedMark{5, 8, "bold", "true"},
+    };
+    CHECK(tr, split.resolve(doc) == split_expected);
+
+    crdt::MarkSet merged(1);
+    merged.add_mark(ItemId{1, 0}, ItemId{1, 3}, "bold", "true");
+    merged.add_mark(ItemId{1, 2}, ItemId{1, 5}, "bold", "true");
+    std::vector<ResolvedMark> merged_expected{ResolvedMark{0, 6, "bold", "true"}};
+    CHECK(tr, merged.resolve(doc) == merged_expected);
+
+    YataDoc boundary(1);
+    boundary.local_insert(0, "abcde");
+    crdt::MarkSet boundary_marks(1);
+    boundary_marks.add_mark(ItemId{1, 1}, ItemId{1, 3}, "bold", "true");
+    boundary.local_insert(1, "X");
+    boundary.local_insert(5, "Y");
+    std::vector<ResolvedMark> boundary_expected{ResolvedMark{2, 5, "bold", "true"}};
+    CHECK(tr, boundary.get_text() == "aXbcdYe");
+    CHECK(tr, boundary_marks.resolve(boundary) == boundary_expected);
+    boundary.local_insert(3, "Z");
+    boundary_expected = {ResolvedMark{2, 6, "bold", "true"}};
+    CHECK(tr, boundary.get_text() == "aXbZcdYe");
+    CHECK(tr, boundary_marks.resolve(boundary) == boundary_expected);
+
+    YataDoc deleted(1);
+    deleted.local_insert(0, "abcdef");
+    crdt::MarkSet deleted_marks(1);
+    deleted_marks.add_mark(ItemId{1, 1}, ItemId{1, 4}, "bold", "true");
+    deleted.local_delete(1, 1);
+    deleted.local_delete(3, 1);
+    std::vector<ResolvedMark> deleted_expected{ResolvedMark{1, 3, "bold", "true"}};
+    CHECK(tr, deleted.get_text() == "acdf");
+    CHECK(tr, deleted_marks.resolve(deleted) == deleted_expected);
+
+    crdt::MarkSet invalid(1);
+    invalid.add_mark(ItemId{1, 5}, ItemId{1, 2}, "bold", "true");
+    invalid.add_mark(ItemId{9, 0}, ItemId{9, 1}, "italic", "true");
+    invalid.add_mark(ItemId{1, 2}, ItemId{1, 2}, "link", "https://c.test");
+    std::vector<ResolvedMark> invalid_expected{ResolvedMark{2, 3, "link", "https://c.test"}};
+    CHECK(tr, invalid.resolve(doc) == invalid_expected);
+}
+
+void test_mark_concurrent_convergence(TestRunner& tr) {
+    using crdt::ResolvedMark;
+
+    YataDoc p1(1);
+    Operation base = p1.local_insert(0, "abcdefgh");
+    YataDoc p2(2);
+    CHECK(tr, p2.integrate(base));
+
+    crdt::MarkSet ms1(1);
+    ms1.add_mark(ItemId{1, 1}, ItemId{1, 6}, "bold", "true");
+    ms1.add_mark(ItemId{1, 3}, ItemId{1, 7}, "italic", "true");
+
+    crdt::MarkSet ms2(2);
+    for (const auto& op : ms1.all_ops()) {
+        ms2.integrate(op);
+    }
+    ms2.add_mark(ItemId{1, 2}, ItemId{1, 5}, "link", "https://a.test");
+    ms2.remove_mark(ItemId{1, 3}, ItemId{1, 4}, "bold");
+
+    Operation insert = p1.local_insert(4, "XX");
+    auto deletes = p2.local_delete(2, 1);
+    CHECK(tr, deletes.size() == 1);
+
+    std::vector<crdt::MarkOp> mark_ops = ms2.all_ops();
+    std::vector<ResolvedMark> expected{
+        ResolvedMark{1, 2, "bold", "true"},
+        ResolvedMark{2, 7, "link", "https://a.test"},
+        ResolvedMark{2, 9, "italic", "true"},
+        ResolvedMark{6, 8, "bold", "true"},
+    };
+
+    std::mt19937_64 rng(20261226ULL);
+    for (int trial = 0; trial < 20; ++trial) {
+        std::vector<Operation> doc_ops{base, insert, deletes[0]};
+        std::vector<crdt::MarkOp> shuffled_marks = mark_ops;
+        std::shuffle(doc_ops.begin(), doc_ops.end(), rng);
+        std::shuffle(shuffled_marks.begin(), shuffled_marks.end(), rng);
+
+        YataDoc replica(static_cast<uint64_t>(100 + trial));
+        for (const auto& op : doc_ops) {
+            replica.integrate(op);
+        }
+        crdt::MarkSet replica_marks(static_cast<uint64_t>(100 + trial));
+        for (const auto& op : shuffled_marks) {
+            replica_marks.integrate(op);
+        }
+        CHECK(tr, replica.get_text() == "abdXXefgh");
+        CHECK(tr, replica.get_stats().pending_ops == 0);
+        CHECK(tr, replica_marks.resolve(replica) == expected);
+    }
+}
+
 void test_compact_snapshot_pruning(TestRunner& tr) {
     YataDoc doc(1);
     doc.local_insert(0, "hello ");
@@ -791,6 +908,8 @@ int main() {
     tr.run("multi_peer_undo_redo_convergence", [&] { test_multi_peer_undo_redo_convergence(tr); });
     tr.run("zorv_map_and_list", [&] { test_zorv_map_and_list(tr); });
     tr.run("rich_text_marks", [&] { test_rich_text_marks(tr); });
+    tr.run("mark_range_splitting", [&] { test_mark_range_splitting(tr); });
+    tr.run("mark_concurrent_convergence", [&] { test_mark_concurrent_convergence(tr); });
     tr.run("compact_snapshot_pruning", [&] { test_compact_snapshot_pruning(tr); });
     tr.run("fuzz_undo_and_list_convergence", [&] { test_fuzz_undo_and_list_convergence(tr); });
     tr.run("zorv_list_50k_stress", [&] { test_zorv_list_50k_stress(tr); });
