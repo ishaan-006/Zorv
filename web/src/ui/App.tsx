@@ -499,12 +499,11 @@ export function App() {
     try {
       await navigator.clipboard.writeText(window.location.href);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      setTimeout(() => setCopied(false), 2500);
     } catch {
       setCopied(false);
     }
   }, []);
-
   const handleToggleOffline = useCallback(() => {
     setOffline((prev) => {
       const next = !prev;
@@ -611,6 +610,12 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {copied && (
+        <div className="room-link-toast" role="status" aria-live="polite">
+          Room link copied to clipboard!
+        </div>
+      )}
 
       <main className="workspace">
         <div className="editor-area">
