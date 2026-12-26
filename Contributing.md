@@ -48,6 +48,83 @@ Zorv is organized as an npm workspaces monorepo alongside a pure C++20 core engi
 | `packages/core/` | `@zorv/core` — TypeScript/JS wrapper around `crdt_engine.wasm`. |
 | `packages/codemirror/` | `@zorv/codemirror` — CodeMirror 6 binding with incremental mapping and echo-loop prevention. |
 | `packages/cli/` | `@zorv/cli` — One-command live file-sharing CLI (`npx zorv <file>`). |
+
+## Verified local setup and test commands
+
+The commands in this section are taken from the current `package.json` files and `playwright.config.ts`. Use them when the broader guidance above and a package script disagree, and update this section if scripts change.
+
+### Install
+
+From the repository root:
+
+```bash
+npm install
+```
+
+The root package is an npm workspaces monorepo covering `packages/*`, `web`, `signaling`, `engine` and `bindings`. The project uses Node.js 18 or newer.
+
+### Build and typecheck
+
+```bash
+npm run build
+npm run typecheck
+```
+
+`npm run build` builds the `@zorv/engine` workspace first, then the `web` workspace. `npm run typecheck` runs the engine TypeScript check with `tsc --noEmit`.
+
+### Unit and integration tests
+
+Engine tests:
+
+```bash
+npm test -w @zorv/engine
+```
+
+Web tests:
+
+```bash
+npm test -w web
+```
+
+Run the suite for each workspace you changed. For engine or CRDT changes, include the engine test result in the pull request. For UI changes, include the web test result and note any browser checks you performed.
+
+### End-to-end tests
+
+Install the Playwright browser once, then run the end-to-end suite from the repository root:
+
+```bash
+npx playwright install chromium
+npx playwright test
+```
+
+The Playwright configuration starts the web app on `http://localhost:5173` and the signaling server on `http://localhost:3001`, reusing existing local servers when they are already running. If a port is already in use by another process, stop that process or update your local configuration before rerunning the suite.
+
+### Environment files
+
+There is no committed `.env.example` in the repository root at the time of writing, so do not rely on copying one. Create local environment files only for the workspace you are running, using the variable names in that workspace code or README. Never commit real secrets, API keys or production URLs with credentials.
+
+For local development, the default ports are:
+
+| Service | Default local address |
+| --- | --- |
+| Web app | `http://localhost:5173` |
+| Signaling server | `http://localhost:3001` |
+
+### Troubleshooting local setup
+
+- If `npm install` fails, confirm Node.js is version 18 or newer and remove stale `node_modules` folders before reinstalling.
+- If the build fails in `@zorv/engine`, run `npm run typecheck` and fix TypeScript errors before debugging the web build.
+- If Playwright cannot start its servers, check whether ports `5173` and `3001` are already used by another process.
+- If Playwright reports a missing browser executable, run `npx playwright install chromium` again.
+- If tests pass locally but fail in CI, include your Node.js version, operating system and exact command in the pull request so maintainers can reproduce the difference.
+
+### Pull request expectations
+
+- Link the issue, for example `Fixes #29`.
+- Keep the change scoped to one issue where practical.
+- List the exact commands you ran and their results.
+- For documentation changes, confirm commands and file paths against the current repository before submitting.
+- Do not commit secrets, local environment files, build output or test artifacts.
 | `packages/mcp/` | `@zorv/mcp` — Model Context Protocol server for conflict-free multi-agent AI editing. |
 | `packages/adapters/` | SQLite and Redis persistence adapters. |
 | `web/` | Browser-based collaborative studio (React, TypeScript, Vite, CodeMirror 6, Web Worker, IndexedDB, AES-256-GCM E2EE). |
