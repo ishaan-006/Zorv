@@ -23,9 +23,8 @@ jobs:
           script: |
             const issue = context.payload.issue;
             const commenter = context.payload.comment.user.login;
-            const assignees = issue.assignees.map(a => a.login);
 
-            if (assignees.includes(commenter)) {
+            if (issue.assignees.length > 0) {
               return;
             }
 
